@@ -1,5 +1,77 @@
-- Konto 0100: Anlagevermögen
-- Konto 5000: Materialaufwand / Wareneinkauf
-- Konto 7000: Dienstleistungen
-- Konto 7010: Telefon und Internet
-- Konto 7020: Strom
+100 / 801001 – Wareneinkauf / Acquisto merci
+(Z. B. Handelswaren, Weiterverkaufswaren, Lebensmittel, merci destinate alla rivendita)
+
+100 / 801002 – Roh-, Hilfs- und Betriebsstoffe / Materie prime, sussidiarie e di consumo
+(Z. B. Verpackungsmaterial, Kartonagen, Folien, Klebeband, Schrauben, Werkstattmaterial, imballaggi, materiali di consumo)
+
+100 / 801003 – Fremdleistungen & Subunternehmer / Prestazioni di terzi e subappalti
+(Z. B. Lohnarbeit, Subunternehmer, Montagearbeiten, lavorazioni esterne, subappalti)
+
+104 / 810001 – Strom / Energia elettrica
+(Z. B. Stromverbrauch, Netzausgaben Strom, Zählergebühr, Systemaufwendungen, energia elettrica, fornitura luce)
+
+104 / 810002 – Gas & Fernwärme / Gas e teleriscaldamento
+(Z. B. Erdgas, Metano, Fernwärme, Heizkosten, pellets, Legna, gas naturale, teleriscaldamento)
+
+104 / 810003 – Wasser & Abwasser / Acqua e fognatura
+(Z. B. Trinkwasser, Wassergebühr, Abwasserentsorgung, fornitura idrica, acqua)
+
+104 / 810004 – Müllabfuhr & Umweltabgaben / Rifiuti e TARI
+(Z. B. Müllgebühr, Entsorgung, Sondermüll, smaltimento rifiuti, TARI)
+
+104 / 811001 – Telekommunikation & Internet / Telefonia e internet
+(Z. B. Festnetz, Mobilfunk, Handyvertrag, Glasfaser, DSL, telefonia mobile, connettività, fibra)
+
+104 / 812001 – Miete & Pacht / Affitti e locazioni
+(Z. B. Büromiete, Lagermiete, Geschäftsraum, Betriebsnebenkosten, locazione immobili, affitto, spese condominiali)
+
+104 / 812002 – Leasing & Langzeitmiete / Leasing e noleggio
+(Z. B. Fahrzeugleasing, Maschinenleasing, Gerätemiete, canone leasing, noleggio lungo termine)
+
+104 / 813001 – Treibstoff PKW / Carburanti autovetture
+(Z. B. Benzin, Diesel PKW, AdBlue PKW, GPL, carburante auto)
+
+104 / 813002 – Treibstoff LKW & Nutzfahrzeuge / Carburanti autocarri e mezzi
+(Z. B. Diesel LKW, Transporter, Traktor, Bagger, gasolio autocarri, macchine agricole)
+
+104 / 813003 – Kfz-Wartung & Reparaturen / Manutenzione e riparazione automezzi
+(Z. B. Werkstatt, Inspektion, Reifen, Ersatzteile, Ölwechsel, Hauptuntersuchung, tagliando, pneumatici, ricambi auto)
+
+104 / 813004 – Maut, Parken & Kfz-Nebenkosten / Pedaggi, parcheggi e spese auto
+(Z. B. Autobahnmaut, Telepass, Parkgebühren, Vignette, pedaggi autostradali, parcheggio)
+
+104 / 814001 – Instandhaltung Gebäude & Anlagen / Manutenzione immobili e impianti
+(Z. B. Handwerker, Elektriker, Installateur, Klimawartung, Maschinenservice, manutenzione ordinaria, riparazione impianti)
+
+104 / 815001 – Versicherungen / Assicurazioni
+(Z. B. Betriebshaftpflicht, Kfz-Versicherung, Gebäudeversicherung, Rechtsschutz, polizza assicurativa, RC auto)
+
+104 / 816001 – Beratung, Steuerberater & Rechtskosten / Consulenze fiscali, legali e tecniche
+(Z. B. Wirtschaftsberater, Notar, Rechtsanwalt, Arbeitsrechtsberater, Buchhaltungsservice, commercialista, notaio, avvocato, consulenza)
+
+104 / 817001 – Bankspesen & Zahlungsverkehr / Commissioni bancarie e incassi
+(Z. B. Kontoführung, Überweisungsgebühren, POS-Gebühren, Kartengebühren, spese bancarie, commissioni POS, Stripe)
+
+104 / 818001 – Büromaterial & Drucksachen / Cancelleria e stampati
+(Z. B. Druckerpapier, Toner, Patronen, Ordner, Briefumschläge, carta, toner, materiale ufficio)
+
+104 / 819001 – Software, Lizenzen & IT-Dienste / Software, licenze e servizi IT
+(Z. B. Cloud-Abo, Hosting, Domain, Microsoft 365, E-Mail, IT-Support, SaaS, licenza software, hosting)
+
+104 / 820001 – Werbung & Marketing / Pubblicità e marketing
+(Z. B. Anzeigen, Social Media Ads, Website, Flyer, Messestand, Sponsoring, Google Ads, pubblicità, marketing)
+
+104 / 821001 – Fracht, Versand & Logistik / Trasporti, spedizioni e corriere
+(Z. B. Paketdienst, Spedition, Kurier, Porto, DHL, GLS, BRT, corriere, trasporto merci, spedizione)
+
+104 / 822001 – Reise, Hotel & Bewirtung / Viaggi, trasferte e rappresentanza
+(Z. B. Hotelübernachtung, Bahnticket, Flug, Restaurant, Verpflegung, albergo, trasferta, ristorante, vitto)
+
+104 / 823001 – Reinigung & Hygiene / Pulizie e igiene
+(Z. B. Reinigungsfirma, Reinigungsmittel, Berufskleidung, Wäscherei, impresa di pulizie, detergenti, lavanderia)
+
+104 / 824001 – Stempelmarken, Steuern & Gebühren / Imposte, tasse e bolli
+(Z. B. Marca da bollo, Kammergebühr, Konzessionsgebühr, Verwaltungsgebühren, bollo virtuale, diritti camerali)
+
+100 / 010001 – Anlagevermögen & Betriebsausstattung / Immobilizzazioni e attrezzature
+(Z. B. Maschinen, Fahrzeuge, Computer, Server, Büromöbel, Werkzeug über Aktivierungsgrenze, macchinari, attrezzature, hardware, mobili ufficio)

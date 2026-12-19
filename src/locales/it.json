@@ -23,5 +23,17 @@
   "restore_confirm_title": "Attenzione: Ripristinare il backup?",
   "restore_confirm_msg": "Vuoi davvero ripristinare i dati dal seguente backup?\n\n{filename}\n\n⚠️ ATTENZIONE: Tutti i dati correnti (fatture, clienti, cache AI) verranno sovrascritti con questo backup!",
   "btn_restore": "Ripristina",
-  "btn_browse_backup": "📁 Seleziona altro file ZIP..."
+  "btn_browse_backup": "📁 Seleziona altro file ZIP...",
+  "onedrive_warning": "⚠️ Avviso privacy: la cartella dati si trova in OneDrive. Per dati reali dei clienti usa una cartella locale (es. C:\\BuchhaltungDaten).",
+  "local_ai_badge": "100 % Locale (Ollama)",
+  "ollama_test_btn": "🔌 Testa connessione e carica modelli",
+  "ollama_local_ok": "Locale – i dati delle fatture non lasciano questo PC.",
+  "ollama_remote_warn": "Attenzione: questo URL non è localhost/127.0.0.1! Verifica privacy e DPA.",
+  "btn_rename_client": "Rinomina...",
+  "btn_delete_client": "Elimina cliente",
+  "btn_invoice_preview": "Anteprima fattura",
+  "btn_rules_bpoint": "Regole & B.Point",
+  "btn_audit_log": "📜 Registro Audit",
+  "chk_skip_duplicates": "Salta automaticamente i duplicati",
+  "chk_bpoint_export": "Esportazione CSV B.Point automatica"
 }

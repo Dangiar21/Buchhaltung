@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QColor, QKeySequence
+from src.ui.theme import ui_font
 
 
 def try_parse_tsv_csv_line(line: str) -> Optional[Dict[str, str]]:
@@ -412,7 +413,7 @@ class KontenplanEditorDialog(QDialog):
         self.table.setRowCount(len(self.entries))
         for row, item in enumerate(self.entries):
             k_item = QTableWidgetItem(item.get('konto', ''))
-            k_item.setFont(QFont("", -1, QFont.Weight.Bold))
+            k_item.setFont(ui_font(bold=True))
             k_item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
             
             n_item = QTableWidgetItem(item.get('name', ''))

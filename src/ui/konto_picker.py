@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QMessageBox, QRadioButton, QButtonGroup
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
+from src.ui.theme import ui_font
 
 from src.ui.kontenplan_editor import parse_kontenplan, serialize_kontenplan, KontoDetailDialog, account_sort_key
 
@@ -117,12 +117,12 @@ class KontoPickerDialog(QDialog):
     Durchsuchbarer Konten-Auswahldialog für den Cache-Editor.
     Ermöglicht das Auswählen bestehender Konten und das Erstellen neuer Konten direkt im Kunden-Kontenplan.
     """
-    def __init__(self, parent=None, client_name: str = "", current_konto: str = "", typ: str = "ER"):
+    def __init__(self, parent=None, client_name: str = "", current_konto: str = "", typ: str = "ER", base_dir: Optional[str] = None):
         super().__init__(parent)
         self.client_name = client_name
         self.current_konto = current_konto.strip()
         self.current_typ = typ
-        self.base_dir = get_base_dir()
+        self.base_dir = base_dir or get_base_dir()
         
         self.selected_konto_str = self.current_konto
         
@@ -261,7 +261,7 @@ class KontoPickerDialog(QDialog):
             desc_str = item.get('beschreibung', '').strip().replace('\n', ' ')
             
             k_item = QTableWidgetItem(konto_str)
-            k_item.setFont(QFont("", -1, QFont.Weight.Bold))
+            k_item.setFont(ui_font(bold=True))
             k_item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
             
             n_item = QTableWidgetItem(name_str)

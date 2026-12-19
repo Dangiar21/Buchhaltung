@@ -15,15 +15,14 @@ from PyQt6.QtGui import QFont, QColor
 import qtawesome as qta
 
 from src.core.kontenplan_learner import (
-    parse_booking_excel,
-    inspect_excel_file,
-    synthesize_terms_for_chunk,
+    apply_confirmed_terms_to_kontenplan,
     clean_and_deduplicate_konto_terms,
     extract_existing_examples_from_desc,
-    apply_confirmed_terms_to_kontenplan,
-    get_gemini_api_key,
-    get_base_dir
+    inspect_excel_file,
+    parse_booking_excel,
+    synthesize_terms_for_chunk,
 )
+from src.core.llm_provider import build_ollama_provider_from_config
 from src.ui.kontenplan_editor import parse_kontenplan
 
 
@@ -40,7 +39,8 @@ class LearnerWorker(QThread):
         selected_sheet: Optional[str] = None,
         col_konto: Optional[str] = None,
         col_desc: Optional[str] = None,
-        col_supplier: Optional[str] = None
+        col_supplier: Optional[str] = None,
+        config: Optional[dict] = None,
     ):
         super().__init__()
         self.excel_path = excel_path
@@ -50,6 +50,7 @@ class LearnerWorker(QThread):
         self.col_konto = col_konto
         self.col_desc = col_desc
         self.col_supplier = col_supplier
+        self.config = config or {}
         self.is_cancelled = False
 
     def cancel(self):
@@ -99,27 +100,19 @@ class LearnerWorker(QThread):
                     "existing_examples": existing_examples
                 }
 
-        # 3. Gemini Client initialisieren
-        api_key = get_gemini_api_key()
-        if not api_key:
-            self.error_signal.emit(
-                "Kein Gemini API-Schlüssel gefunden!\n"
-                "Bitte trage deinen API-Schlüssel in den Einstellungen ein."
-            )
-            return
-
-        try:
-            from google import genai
-            client = genai.Client(api_key=api_key)
-        except Exception as e:
-            self.error_signal.emit(f"Fehler beim Initialisieren des Gemini-Clients: {e}")
+        # 3. Lokalen Ollama-Provider prüfen & initialisieren
+        provider = build_ollama_provider_from_config(self.config)
+        model_name = provider.default_model
+        ok, health_msg = provider.check_health(required_model=model_name)
+        if not ok:
+            self.error_signal.emit(f"Lokale KI (Ollama) nicht bereit:\n\n{health_msg}")
             return
 
         results = {}
         total_konten = len(items_by_konto)
         current_idx = 0
 
-        # 4. Pro Konto in 50er Batches analysieren
+        # 4. Pro Konto in 25er Batches lokal analysieren
         for konto_key, items in items_by_konto.items():
             if self.is_cancelled:
                 return
@@ -127,19 +120,17 @@ class LearnerWorker(QThread):
             current_idx += 1
             pct = 10 + int((current_idx / total_konten) * 80)
             self.progress_signal.emit(
-                pct, 
-                f"Analysiere Konto {current_idx}/{total_konten}: {konto_key} ({len(items)} Positionen)..."
+                pct,
+                f"Analysiere Konto {current_idx}/{total_konten}: {konto_key} ({len(items)} Positionen)...",
             )
 
-            # Bestehende Beispiele für dieses Konto suchen
             matched_existing_info = None
             for ex_k, info in existing_konten_map.items():
                 if konto_key.lower() in ex_k.lower() or ex_k.lower() in konto_key.lower():
                     matched_existing_info = info
                     break
-                # Vergleiche reine Ziffern
-                nums_input = re.findall(r'\d{4,}', konto_key)
-                nums_existing = re.findall(r'\d{4,}', ex_k)
+                nums_input = re.findall(r"\d{4,}", konto_key)
+                nums_existing = re.findall(r"\d{4,}", ex_k)
                 if nums_input and nums_existing and nums_input[-1] == nums_existing[-1]:
                     matched_existing_info = info
                     break
@@ -147,24 +138,23 @@ class LearnerWorker(QThread):
             existing_examples = matched_existing_info["existing_examples"] if matched_existing_info else []
             is_new_konto = matched_existing_info is None
 
-            # In Chunks von 50 Positionen an Gemini schicken
-            chunk_size = 50
+            chunk_size = 25
             raw_proposed_terms = []
             for i in range(0, len(items), chunk_size):
                 if self.is_cancelled:
                     return
-                chunk = items[i:i + chunk_size]
-                terms = await synthesize_terms_for_chunk(client, konto_key, chunk)
+                chunk = items[i : i + chunk_size]
+                terms = await synthesize_terms_for_chunk(provider, konto_key, chunk, model=model_name)
                 raw_proposed_terms.extend(terms)
 
-            # Deduplizieren & Stufe 2 Bereinigung
             if raw_proposed_terms:
                 cleaned_terms = await clean_and_deduplicate_konto_terms(
-                    client=client,
+                    provider=provider,
                     konto_name=konto_key,
                     existing_terms=existing_examples,
                     raw_proposed_terms=raw_proposed_terms,
-                    max_limit=20
+                    max_limit=20,
+                    model=model_name,
                 )
             else:
                 cleaned_terms = []
@@ -222,12 +212,14 @@ class KontenplanLearnerDialog(QDialog):
         self,
         parent=None,
         controller=None,
+        config_manager=None,
         initial_client: Optional[str] = None,
         initial_typ: str = "ER",
-        initial_file_path: Optional[str] = None
+        initial_file_path: Optional[str] = None,
     ):
         super().__init__(parent)
         self.controller = controller
+        self.config_manager = config_manager or getattr(controller, "config_manager", None)
         self.initial_client = initial_client
         self.initial_typ = initial_typ
         self.initial_file_path = initial_file_path
@@ -841,6 +833,7 @@ class KontenplanLearnerDialog(QDialog):
         self.progress_bar.setValue(0)
         self.lbl_progress_detail.setText("Starte KI-Batchverarbeitung...")
 
+        cfg = dict(self.config_manager.config) if self.config_manager else {}
         self.worker = LearnerWorker(
             excel_path=self.selected_excel_path,
             target_kontenplan_path=self.target_kontenplan_path,
@@ -848,7 +841,8 @@ class KontenplanLearnerDialog(QDialog):
             selected_sheet=sheet,
             col_konto=col_konto,
             col_desc=col_desc,
-            col_supplier=col_supplier
+            col_supplier=col_supplier,
+            config=cfg,
         )
         self.worker.progress_signal.connect(self.on_worker_progress)
         self.worker.finished_signal.connect(self.on_worker_finished)

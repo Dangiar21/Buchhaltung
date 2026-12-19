@@ -201,6 +201,36 @@ class TestKontenplanLearner(unittest.TestCase):
         self.assertIn("Gesammelte_XML_Daten.xlsx", str(ctx.exception))
         self.assertIn("Gesammelte_Buchungen.xlsx", str(ctx.exception))
 
+    def test_synthesize_and_clean_terms_with_local_provider(self):
+        import asyncio
+        from src.core.kontenplan_learner import clean_and_deduplicate_konto_terms, synthesize_terms_for_chunk
+        from src.core.llm_provider import LLMProvider
+
+        class MockProvider(LLMProvider):
+            @property
+            def default_model(self):
+                return "gemma4:26b"
+
+            async def chat_json(self, system_prompt, user_prompt, json_schema, model=None, temperature=0.1):
+                return {"begriffe": ["Schrauben", "Dübel", "Holzverbinder"]}
+
+            def list_models(self):
+                return ["gemma4:26b"]
+
+            def check_health(self, required_model=None):
+                return True, "OK"
+
+        provider = MockProvider()
+        terms = asyncio.run(
+            synthesize_terms_for_chunk(provider, "801002", [{"beschreibung": "Würth Torx 4x40", "lieferant": "Würth"}])
+        )
+        self.assertEqual(terms, ["Schrauben", "Dübel", "Holzverbinder"])
+
+        cleaned = asyncio.run(
+            clean_and_deduplicate_konto_terms(provider, "801002", ["Karton"], terms, max_limit=3)
+        )
+        self.assertEqual(len(cleaned), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

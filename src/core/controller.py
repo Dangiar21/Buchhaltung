@@ -1,80 +1,166 @@
+import concurrent.futures
+import datetime
+import fnmatch
+import inspect
+import logging
 import os
 import re
-import json
 import shutil
+import tempfile
 import threading
-import logging
-import datetime
 import time
-import concurrent.futures
-from src.db.database import init_db, Kunde
-from src.db.validators import ClientDataValidator
+import zipfile
+from typing import Callable, List, Optional, Tuple
+
 from pydantic import ValidationError
 
-try:
-    from Programme.Buchungen_erstellen.Buchung_KI import ensure_konten_template
-except ImportError:
-    ensure_konten_template = None
-    
-# Try importing module functions directly or passing them.
-# The modules are currently in Programme. We'll import them via sys.path or absolute imports if added.
-import sys
-script_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if script_dir not in sys.path:
-    sys.path.append(script_dir)
-sys.path.append(os.path.join(script_dir, 'Programme', 'Buchungen erstellen'))
-sys.path.append(os.path.join(script_dir, 'Programme', 'XML zu Excel'))
-
-sys.path.append(os.path.join(script_dir, 'Programme', 'KI_Training'))
-sys.path.append(os.path.join(script_dir, 'Programme', 'CSV zu Excel'))
-
-try:
-    from BuchungenErstellen import run_conversion
-except ImportError:
-    run_conversion = None
-
-try:
-    from XMLzuExcel import run_conversion as run_xml_to_excel
-except ImportError:
-    run_xml_to_excel = None
-
-try:
-    from CSVzuExcel import run_conversion as run_csv_to_excel
-except ImportError:
-    run_csv_to_excel = None
-
-
-
-try:
-    import Buchung_KI
-    from Buchung_KI import ensure_konten_template
-except ImportError:
-    Buchung_KI = None
-    ensure_konten_template = None
-
-
+from src.core import booking_ai, booking_engine, csv_exporter, xml_exporter
+from src.core.config import ConfigManager
+from src.core.llm_provider import build_ollama_provider_from_config
+from src.core.text_utils import get_project_root, sanitize_filename
+from src.db.database import DatabaseService
+from src.db.validators import ClientDataValidator
 
 logger = logging.getLogger(__name__)
 
+_BACKUP_EXCLUDE_PATTERNS = (
+    "*.env",
+    "*api_key*",
+    "*.db-wal",
+    "*.db-shm",
+    "*.pyc",
+    "*.pyo",
+)
+_BACKUP_EXCLUDE_DIRS = {"__pycache__", ".venv", "venv", ".git", ".pytest_cache"}
+
+
+def _is_excluded_from_backup(rel_path: str, filename: str) -> bool:
+    parts = {p.lower() for p in rel_path.replace("\\", "/").split("/")}
+    if parts & _BACKUP_EXCLUDE_DIRS:
+        return True
+    lower_name = filename.lower()
+    if any(fnmatch.fnmatch(lower_name, pat) for pat in _BACKUP_EXCLUDE_PATTERNS):
+        return True
+    # Alte kunden.db nicht mehr mitsichern (einheitliche DB liegt in Systemdaten/buchhaltung.db)
+    if rel_path.replace("\\", "/").lower() == "kunden/kunden.db":
+        return True
+    return False
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: str) -> None:
+    """Entpackt eine ZIP-Datei mit Zip-Slip-Schutz gegen Pfad-Ausbruch."""
+    target_abs = os.path.abspath(target_dir)
+    for member in zf.infolist():
+        member_path = os.path.abspath(os.path.join(target_abs, member.filename))
+        if os.path.commonpath([target_abs, member_path]) != target_abs:
+            raise ValueError(f"Unsicherer Pfad im Backup-Archiv erkannt: {member.filename}")
+    zf.extractall(target_abs)
+
+
+def _invoke_callback(cb: Optional[Callable], *args) -> None:
+    if not cb:
+        return
+    try:
+        sig = inspect.signature(cb)
+        params = list(sig.parameters.values())
+        if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+            cb(*args)
+        else:
+            cb(*args[: len(params)])
+    except Exception as e:
+        logger.error("Fehler im Callback: %s", e)
+
+
 class AppController:
-    def __init__(self, base_kunden_dir):
-        self.base_kunden_dir = base_kunden_dir
-        if not os.path.exists(self.base_kunden_dir):
-            os.makedirs(self.base_kunden_dir)
-        db_path = os.path.join(self.base_kunden_dir, "kunden.db")
-        self.session = init_db(db_path)
-        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-        
-        self.project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        self.base_dir = os.path.dirname(os.path.abspath(self.base_kunden_dir))
-        self.templates_dir = os.path.join(self.project_root, "Systemdaten", "Templates")
+    """Zentraler Anwendungscontroller mit einheitlicher SQLite-DB, sicherem Backup & lokalem Ollama-LLM."""
+
+    def __init__(self, base_kunden_dir: str, config_manager: Optional[ConfigManager] = None):
+        self.base_kunden_dir = os.path.abspath(base_kunden_dir)
+        os.makedirs(self.base_kunden_dir, exist_ok=True)
+        self.base_dir = os.path.dirname(self.base_kunden_dir)
+        self.project_root = get_project_root()
+        self.config_manager = config_manager
+
+        self.system_dir = os.path.join(self.base_dir, "Systemdaten")
+        os.makedirs(self.system_dir, exist_ok=True)
+        self.templates_dir = os.path.join(self.system_dir, "Templates")
         os.makedirs(self.templates_dir, exist_ok=True)
 
-    def get_templates_dir(self):
+        # Einheitliche SQLite-Datenbank
+        self.db_path = os.path.join(self.system_dir, "buchhaltung.db")
+        self.db = DatabaseService(self.db_path)
+
+        # Einmalige/automatische Migration aus Alt-DBs & Excel-Stammdaten
+        legacy_kunden_db = os.path.join(self.base_kunden_dir, "kunden.db")
+        legacy_rules_xlsx = os.path.join(self.system_dir, "Globale_KontenRegeln.xlsx")
+        legacy_targa_xlsx = os.path.join(self.system_dir, "TargaListe.xlsx")
+        self.db.migrate_legacy_data(
+            legacy_kunden_db_path=legacy_kunden_db,
+            legacy_rules_excel=legacy_rules_xlsx,
+            legacy_targa_excel=legacy_targa_xlsx,
+        )
+
+        # Sicherstellen, dass Standard-Templates existieren (bei frischem Datenverzeichnis kopieren)
+        self._bootstrap_templates_from_project()
+
+        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self._active_cancel_event: Optional[threading.Event] = None
+
+    def _bootstrap_templates_from_project(self) -> None:
+        proj_templates = os.path.join(self.project_root, "Systemdaten", "Templates")
+        if os.path.abspath(proj_templates) == os.path.abspath(self.templates_dir):
+            return
+        if not os.path.exists(proj_templates):
+            return
+        existing = [f for f in os.listdir(self.templates_dir) if f.endswith(".txt")]
+        if existing:
+            return
+        for fname in os.listdir(proj_templates):
+            if fname.endswith(".txt"):
+                shutil.copy2(os.path.join(proj_templates, fname), os.path.join(self.templates_dir, fname))
+
+    def shutdown(self) -> None:
+        self.cancel_task()
+        self.executor.shutdown(wait=False, cancel_futures=False)
+        self.db.close()
+
+    def switch_data_dir(self, new_data_root: str) -> None:
+        """Wechselt das aktive Datenverzeichnis (Hot-Reload ohne App-Neustart)."""
+        target_root = os.path.abspath(new_data_root.strip()) if new_data_root and new_data_root.strip() else self.project_root
+        new_kunden_dir = os.path.join(target_root, "Kunden")
+        new_sys_dir = os.path.join(target_root, "Systemdaten")
+        new_templates_dir = os.path.join(new_sys_dir, "Templates")
+        new_db_path = os.path.join(new_sys_dir, "buchhaltung.db")
+
+        if os.path.abspath(new_db_path) == os.path.abspath(self.db_path):
+            return
+
+        os.makedirs(new_kunden_dir, exist_ok=True)
+        os.makedirs(new_sys_dir, exist_ok=True)
+        os.makedirs(new_templates_dir, exist_ok=True)
+
+        self.db.close()
+        self.base_dir = target_root
+        self.base_kunden_dir = new_kunden_dir
+        self.system_dir = new_sys_dir
+        self.templates_dir = new_templates_dir
+        self.db_path = new_db_path
+        self.db = DatabaseService(self.db_path)
+        self.db.migrate_legacy_data(
+            legacy_kunden_db_path=os.path.join(self.base_kunden_dir, "kunden.db"),
+            legacy_rules_excel=os.path.join(self.system_dir, "Globale_KontenRegeln.xlsx"),
+            legacy_targa_excel=os.path.join(self.system_dir, "TargaListe.xlsx"),
+        )
+        self._bootstrap_templates_from_project()
+        logger.info("Datenverzeichnis gewechselt auf: %s", self.base_dir)
+
+    # ------------------------------------------------------------------
+    # KONTENPLAN-VORLAGEN
+    # ------------------------------------------------------------------
+    def get_templates_dir(self) -> str:
         return self.templates_dir
 
-    def get_available_templates(self):
-        """Gibt eine sortierte Liste aller Vorlagennamen zurück."""
+    def get_available_templates(self) -> List[str]:
         templates = set()
         if os.path.exists(self.templates_dir):
             for fname in os.listdir(self.templates_dir):
@@ -82,482 +168,492 @@ class AppController:
                     name = fname[3:-4].strip()
                     if name:
                         templates.add(name)
-        result = sorted(list(templates))
+        result = sorted(templates)
         if not result:
             result = ["Standard"]
             self.ensure_template_files("Standard")
         return result
 
-    def get_template_path(self, template_name, typ):
-        """Gibt den Dateipfad zu einer Vorlagendatei zurück und stellt sicher, dass sie existiert."""
-        clean_name = re.sub(r'[<>:"/\\|?*]', '_', template_name).strip()
-        filename = f"{typ}_{clean_name}.txt"
-        file_path = os.path.join(self.templates_dir, filename)
+    def get_template_path(self, template_name: str, typ: str) -> str:
+        clean_name = sanitize_filename(template_name)
+        file_path = os.path.join(self.templates_dir, f"{typ}_{clean_name}.txt")
         if not os.path.exists(file_path):
             os.makedirs(self.templates_dir, exist_ok=True)
             with open(file_path, "w", encoding="utf-8") as f:
                 if typ == "ER":
-                    f.write("- Konto 5000: Wareneinkauf\n- Konto 7000: Dienstleistungen\n")
+                    f.write("100 / 801001 – Wareneinkauf / Acquisto merci\n")
                 else:
-                    f.write("- Konto 4000: Umsatzerlöse\n")
+                    f.write("200 / 401001 – Umsatzerlöse / Ricavi vendite\n")
         return file_path
 
-    def ensure_template_files(self, template_name):
-        """Stellt sicher, dass sowohl ER als auch AR Vorlagendateien existieren."""
-        for typ in ["ER", "AR"]:
+    def ensure_template_files(self, template_name: str) -> None:
+        for typ in ("ER", "AR"):
             self.get_template_path(template_name, typ)
 
-    def create_template(self, template_name, base_template=None):
-        """Erstellt eine neue Kontenplan-Vorlage, optional basierend auf einer bestehenden."""
-        clean_name = re.sub(r'[<>:"/\\|?*]', '_', template_name).strip()
+    def create_template(self, template_name: str, base_template: Optional[str] = None) -> Tuple[bool, str]:
+        clean_name = sanitize_filename(template_name)
         if not clean_name:
             return False, "Der Vorlagenname darf nicht leer sein."
-        
+
         er_path = os.path.join(self.templates_dir, f"ER_{clean_name}.txt")
         ar_path = os.path.join(self.templates_dir, f"AR_{clean_name}.txt")
-        
         if os.path.exists(er_path) or os.path.exists(ar_path):
             return False, f"Eine Vorlage mit dem Namen '{clean_name}' existiert bereits."
-            
+
         try:
             os.makedirs(self.templates_dir, exist_ok=True)
             if base_template and base_template in self.get_available_templates():
-                base_er = self.get_template_path(base_template, "ER")
-                base_ar = self.get_template_path(base_template, "AR")
-                shutil.copy2(base_er, er_path)
-                shutil.copy2(base_ar, ar_path)
+                shutil.copy2(self.get_template_path(base_template, "ER"), er_path)
+                shutil.copy2(self.get_template_path(base_template, "AR"), ar_path)
             else:
                 with open(er_path, "w", encoding="utf-8") as f:
-                    f.write("- Konto 5000: Wareneinkauf\n- Konto 7000: Dienstleistungen\n")
+                    f.write("100 / 801001 – Wareneinkauf / Acquisto merci\n")
                 with open(ar_path, "w", encoding="utf-8") as f:
-                    f.write("- Konto 4000: Umsatzerlöse\n")
+                    f.write("200 / 401001 – Umsatzerlöse / Ricavi vendite\n")
             return True, clean_name
         except Exception as e:
-            logger.error(f"Fehler beim Erstellen der Vorlage '{clean_name}': {e}")
+            logger.error("Fehler beim Erstellen der Vorlage '%s': %s", clean_name, e)
             return False, str(e)
 
-    def duplicate_template(self, source_name, new_name):
+    def duplicate_template(self, source_name: str, new_name: str) -> Tuple[bool, str]:
         return self.create_template(new_name, base_template=source_name)
 
-    def rename_template(self, old_name, new_name):
-        """Benennt eine Vorlage um."""
-        clean_old = re.sub(r'[<>:"/\\|?*]', '_', old_name).strip()
-        clean_new = re.sub(r'[<>:"/\\|?*]', '_', new_name).strip()
+    def rename_template(self, old_name: str, new_name: str) -> Tuple[bool, str]:
+        clean_old = sanitize_filename(old_name)
+        clean_new = sanitize_filename(new_name)
         if not clean_new:
             return False, "Der neue Vorlagenname darf nicht leer sein."
         if clean_old == clean_new:
             return True, clean_new
-            
+
         new_er = os.path.join(self.templates_dir, f"ER_{clean_new}.txt")
         new_ar = os.path.join(self.templates_dir, f"AR_{clean_new}.txt")
         if os.path.exists(new_er) or os.path.exists(new_ar):
             return False, f"Eine Vorlage mit dem Namen '{clean_new}' existiert bereits."
-            
+
         try:
-            old_er = self.get_template_path(clean_old, "ER")
-            old_ar = self.get_template_path(clean_old, "AR")
-            shutil.move(old_er, new_er)
-            shutil.move(old_ar, new_ar)
+            shutil.move(self.get_template_path(clean_old, "ER"), new_er)
+            shutil.move(self.get_template_path(clean_old, "AR"), new_ar)
             return True, clean_new
         except Exception as e:
-            logger.error(f"Fehler beim Umbenennen der Vorlage '{clean_old}' zu '{clean_new}': {e}")
+            logger.error("Fehler beim Umbenennen der Vorlage '%s' zu '%s': %s", clean_old, clean_new, e)
             return False, str(e)
 
-    def delete_template(self, template_name):
-        """Löscht eine Vorlage. Mindestens eine Vorlage muss im System verbleiben."""
-        all_templates = self.get_available_templates()
-        if len(all_templates) <= 1:
+    def delete_template(self, template_name: str) -> Tuple[bool, str]:
+        if len(self.get_available_templates()) <= 1:
             return False, "Die letzte verbleibende Vorlage kann nicht gelöscht werden."
-            
-        clean_name = re.sub(r'[<>:"/\\|?*]', '_', template_name).strip()
-        er_path = os.path.join(self.templates_dir, f"ER_{clean_name}.txt")
-        ar_path = os.path.join(self.templates_dir, f"AR_{clean_name}.txt")
-        
+        clean_name = sanitize_filename(template_name)
         try:
-            if os.path.exists(er_path):
-                os.remove(er_path)
-            if os.path.exists(ar_path):
-                os.remove(ar_path)
+            for typ in ("ER", "AR"):
+                p = os.path.join(self.templates_dir, f"{typ}_{clean_name}.txt")
+                if os.path.exists(p):
+                    os.remove(p)
             return True, clean_name
         except Exception as e:
-            logger.error(f"Fehler beim Löschen der Vorlage '{clean_name}': {e}")
+            logger.error("Fehler beim Löschen der Vorlage '%s': %s", clean_name, e)
             return False, str(e)
 
-
-    def get_all_clients(self):
+    # ------------------------------------------------------------------
+    # KUNDEN
+    # ------------------------------------------------------------------
+    def get_all_clients(self) -> List[str]:
         try:
-            results = self.session.query(Kunde.name).order_by(Kunde.name).all()
-            return [r[0] for r in results]
+            return self.db.list_clients()
         except Exception as e:
-            logger.error(f"Fehler beim Laden der Kunden: {e}")
+            logger.error("Fehler beim Laden der Kunden: %s", e)
             return []
 
-    def get_client_data(self, name):
+    def get_client_data(self, name: str) -> dict:
         try:
-            kunde = self.session.query(Kunde).filter_by(name=name).first()
-            if kunde:
-                return {
-                    "Kundenname": kunde.name,
-                    "Rechtsform": kunde.rechtsform,
-                    "Beschreibung": kunde.beschreibung,
-                    "Partita_IVA": kunde.partita_iva,
-                    "Codice_Fiscale": kunde.codice_fiscale,
-                    "Regime_Contabile": kunde.regime_contabile,
-                    "Liquidazione_IVA": kunde.liquidazione_iva,
-                    "Adresse": kunde.adresse,
-                    "PEC": kunde.pec,
-                    "SDI": kunde.sdi,
-                    "IBAN": kunde.iban
-                }
-            return {}
+            return self.db.get_client(name) or {}
         except Exception as e:
-            logger.error(f"Fehler beim Laden der Kundendaten: {e}")
+            logger.error("Fehler beim Laden der Kundendaten: %s", e)
             return {}
 
-    def get_dashboard_stats(self):
+    def get_client_dir(self, client_name: str) -> str:
+        c_data = self.db.get_client(client_name)
+        folder = c_data["folder_name"] if c_data else sanitize_filename(client_name)
+        return os.path.join(self.base_kunden_dir, folder)
+
+    def save_client(self, name_raw: str, is_edit: bool, client_data: dict, template_name: Optional[str]) -> Tuple[bool, str]:
         try:
-            client_count = self.session.query(Kunde).count()
-            
-            backup_dir = os.path.join(os.path.dirname(self.base_kunden_dir), "Backups")
+            to_validate = dict(client_data)
+            to_validate["Kundenname"] = name_raw
+            validated = ClientDataValidator(**to_validate)
+        except ValidationError as e:
+            error_msg = e.errors()[0]["msg"].replace("Value error, ", "")
+            logger.error("Validierungsfehler: %s", error_msg)
+            return False, error_msg
+
+        clean_data = validated.model_dump()
+        name = sanitize_filename(clean_data["Kundenname"])
+        clean_data["Kundenname"] = name
+        client_dir = os.path.join(self.base_kunden_dir, name)
+        nutzerdaten_dir = os.path.join(client_dir, "Nutzerdaten")
+
+        if not is_edit and self.db.get_client(name) is not None:
+            logger.error("Kunde '%s' existiert bereits!", name)
+            return False, f"Kunde '{name}' existiert bereits!"
+
+        if not is_edit:
+            os.makedirs(os.path.join(client_dir, "Rechnungen"), exist_ok=True)
+            os.makedirs(os.path.join(client_dir, "Buchhaltung"), exist_ok=True)
+            os.makedirs(os.path.join(client_dir, "Analyse"), exist_ok=True)
+            os.makedirs(nutzerdaten_dir, exist_ok=True)
+
+            if template_name:
+                for typ in ("ER", "AR"):
+                    template_path = self.get_template_path(template_name, typ)
+                    target_txt = os.path.join(nutzerdaten_dir, f"{typ}_Kontenplan.txt")
+                    if os.path.exists(template_path):
+                        shutil.copy2(template_path, target_txt)
+            else:
+                booking_ai.ensure_konten_template(nutzerdaten_dir, base_dir=self.base_dir)
+
+        ok, res, kid = self.db.upsert_client(clean_data, is_edit=is_edit)
+        if not ok:
+            return False, res
+
+        action = "client_updated" if is_edit else "client_created"
+        self.db.log_audit(action=action, details=f"Kunde '{res}' gespeichert.", kunde_id=kid)
+        logger.info("\n=> Kunde '%s' erfolgreich %s!", res, "aktualisiert" if is_edit else "angelegt")
+        return True, res
+
+    def rename_client(self, old_name: str, new_name_raw: str) -> Tuple[bool, str]:
+        new_name = sanitize_filename(new_name_raw)
+        if not new_name:
+            return False, "Der neue Kundenname darf nicht leer sein."
+        if old_name == new_name:
+            return True, new_name
+
+        c_data = self.db.get_client(old_name)
+        if not c_data:
+            return False, f"Kunde '{old_name}' nicht gefunden."
+
+        old_dir = os.path.join(self.base_kunden_dir, c_data["folder_name"])
+        new_dir = os.path.join(self.base_kunden_dir, new_name)
+        if os.path.exists(new_dir):
+            return False, f"Der Zielordner '{new_name}' existiert bereits."
+
+        ok, msg = self.db.rename_client(old_name, new_name, new_name)
+        if not ok:
+            return False, msg
+
+        try:
+            if os.path.exists(old_dir):
+                shutil.move(old_dir, new_dir)
+        except Exception as e:
+            # Rollback in DB
+            self.db.rename_client(new_name, old_name, c_data["folder_name"])
+            return False, f"Ordner konnte nicht umbenannt werden: {e}"
+
+        if self.config_manager:
+            self.config_manager.rename_recent_client(old_name, new_name)
+        self.db.log_audit(action="client_renamed", details=f"'{old_name}' -> '{new_name}'", client_name=new_name)
+        return True, new_name
+
+    def delete_client(self, name: str, delete_files: bool = True) -> Tuple[bool, str]:
+        ok, folder_or_err = self.db.delete_client(name)
+        if not ok:
+            return False, folder_or_err
+
+        if delete_files:
+            client_dir = os.path.join(self.base_kunden_dir, folder_or_err)
+            if os.path.exists(client_dir):
+                try:
+                    shutil.rmtree(client_dir)
+                except Exception as e:
+                    logger.warning("Kundenordner konnte nicht vollständig gelöscht werden (%s): %s", client_dir, e)
+
+        if self.config_manager:
+            self.config_manager.remove_recent_client(name)
+        self.db.log_audit(action="client_deleted", details=f"Kunde '{name}' gelöscht (Dateien={delete_files}).")
+        return True, name
+
+    # ------------------------------------------------------------------
+    # DASHBOARD STATS
+    # ------------------------------------------------------------------
+    def get_dashboard_stats(self) -> dict:
+        try:
+            client_count = self.db.count_clients()
+            backup_dir = os.path.join(self.base_dir, "Backups")
             last_backup = "Nie"
             if os.path.exists(backup_dir):
                 backups = [f for f in os.listdir(backup_dir) if f.endswith(".zip")]
                 if backups:
                     backups.sort(key=lambda x: os.path.getmtime(os.path.join(backup_dir, x)), reverse=True)
-                    latest_backup = backups[0]
-                    # Format timestamp
-                    import time
-                    mod_time = os.path.getmtime(os.path.join(backup_dir, latest_backup))
-                    last_backup = time.strftime('%d.%m.%Y %H:%M', time.localtime(mod_time))
-                    
+                    mod_time = os.path.getmtime(os.path.join(backup_dir, backups[0]))
+                    last_backup = time.strftime("%d.%m.%Y %H:%M", time.localtime(mod_time))
             return {
                 "client_count": client_count,
-                "last_backup": last_backup
+                "last_backup": last_backup,
+                "rules_count": self.db.count_rules(include_all=True),
+                "vehicles_count": self.db.count_vehicles(),
             }
         except Exception as e:
-            logger.error(f"Fehler beim Laden der Dashboard-Stats: {e}")
-            return {"client_count": 0, "last_backup": "Fehler"}
+            logger.error("Fehler beim Laden der Dashboard-Stats: %s", e)
+            return {"client_count": 0, "last_backup": "Fehler", "rules_count": 0, "vehicles_count": 0}
 
-    def save_client(self, name_raw, is_edit, client_data, template_name):
+    # ------------------------------------------------------------------
+    # SICHERES BACKUP & RESTORE
+    # ------------------------------------------------------------------
+    def create_backup(self, on_finish: Optional[Callable] = None) -> bool:
         try:
-            client_data_to_validate = client_data.copy()
-            client_data_to_validate["Kundenname"] = name_raw
-            ClientDataValidator(**client_data_to_validate)
-        except ValidationError as e:
-            error_msg = e.errors()[0]['msg']
-            if "Value error, " in error_msg:
-                error_msg = error_msg.replace("Value error, ", "")
-            logger.error(f"Validierungsfehler: {error_msg}")
-            return False, error_msg
-
-        name = re.sub(r'[<>:"/\\|?*]', '_', name_raw)
-        client_dir = os.path.join(self.base_kunden_dir, name)
-        info_nutzerdaten_dir = os.path.join(client_dir, "Nutzerdaten")
-        
-        if is_edit:
-            success_msg = f"\\n=> Kunde '{name}' erfolgreich aktualisiert!"
-        else:
-            if os.path.exists(client_dir) or self.session.query(Kunde).filter_by(name=name).first():
-                logger.error(f"Kunde '{name}' existiert bereits!")
-                return False, name
-                
-            os.makedirs(client_dir, exist_ok=True)
-            os.makedirs(os.path.join(client_dir, "Rechnungen"), exist_ok=True)
-            os.makedirs(os.path.join(client_dir, "Buchhaltung"), exist_ok=True)
-            os.makedirs(os.path.join(client_dir, "Analyse"), exist_ok=True)
-            os.makedirs(info_nutzerdaten_dir, exist_ok=True)
-            
-            if template_name:
-                for typ in ["ER", "AR"]:
-                    template_path = self.get_template_path(template_name, typ)
-                    target_txt_path = os.path.join(info_nutzerdaten_dir, f"{typ}_Kontenplan.txt")
-                    if os.path.exists(template_path):
-                        shutil.copy2(template_path, target_txt_path)
-                    else:
-                        with open(target_txt_path, "w", encoding="utf-8") as f:
-                            f.write("- Konto 0000: Unbekannt\n")
-            elif ensure_konten_template:
-                ensure_konten_template(info_nutzerdaten_dir)
-            
-            success_msg = f"\n=> Kunde '{name}' erfolgreich angelegt!"
-
-        try:
-            kunde = self.session.query(Kunde).filter_by(name=name).first()
-            if not kunde:
-                kunde = Kunde(name=name)
-                self.session.add(kunde)
-            
-            kunde.rechtsform = client_data.get("Rechtsform", "")
-            kunde.beschreibung = client_data.get("Beschreibung", "")
-            kunde.partita_iva = client_data.get("Partita_IVA", "")
-            kunde.codice_fiscale = client_data.get("Codice_Fiscale", "")
-            kunde.regime_contabile = client_data.get("Regime_Contabile", "")
-            kunde.liquidazione_iva = client_data.get("Liquidazione_IVA", "")
-            kunde.adresse = client_data.get("Adresse", "")
-            kunde.pec = client_data.get("PEC", "")
-            kunde.sdi = client_data.get("SDI", "")
-            kunde.iban = client_data.get("IBAN", "")
-            
-            self.session.commit()
-            logger.info(success_msg)
-            return True, name
-        except Exception as e:
-            self.session.rollback()
-            logger.error(f"Fehler beim Speichern der Kundendaten in der DB: {e}")
-            return False, name
-
-    def create_backup(self, on_finish=None):
-        """Erstellt ein vollständiges ZIP-Backup von Kunden/, Systemdaten/ und config.json im Ordner Backups/."""
-        try:
-            import zipfile
             backup_dir = os.path.join(self.base_dir, "Backups")
             os.makedirs(backup_dir, exist_ok=True)
-            
             timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            backup_filename = f"Backup_Buchhaltung_{timestamp}.zip"
-            backup_path = os.path.join(backup_dir, backup_filename)
-            
-            logger.info(f"\nStarte vollständiges Backup nach {backup_path}... Bitte warten.")
-            
+            backup_path = os.path.join(backup_dir, f"Backup_Buchhaltung_{timestamp}.zip")
+
+            logger.info("\nStarte vollständiges Backup nach %s...", backup_path)
+
             def _backup_thread():
+                tmp_dir = tempfile.mkdtemp(prefix="bh_backup_")
                 try:
-                    with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                        # 1. Kunden-Ordner (Mandanten, Rechnungen, kunden.db etc.)
+                    # 1. Atomarer SQLite-Snapshot (WAL-sicher!)
+                    snapshot_db = os.path.join(tmp_dir, "buchhaltung.db")
+                    if os.path.exists(self.db_path):
+                        self.db.backup_to_file(snapshot_db)
+
+                    with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                        # SQLite Snapshot einpacken
+                        if os.path.exists(snapshot_db):
+                            zf.write(snapshot_db, arcname="Systemdaten/buchhaltung.db")
+
+                        # Kunden/ (ohne alte kunden.db, Secrets, WAL/SHM)
                         if os.path.exists(self.base_kunden_dir):
                             for root, dirs, files in os.walk(self.base_kunden_dir):
+                                dirs[:] = [d for d in dirs if d.lower() not in _BACKUP_EXCLUDE_DIRS]
                                 for f in files:
                                     full_path = os.path.join(root, f)
                                     rel_path = os.path.relpath(full_path, self.base_dir)
+                                    if _is_excluded_from_backup(rel_path, f):
+                                        continue
                                     zf.write(full_path, arcname=rel_path)
-                                    
-                        # 2. Systemdaten (buchhaltung.db KI-Cache, Globale Regeln, API Key etc.)
-                        sys_dir = os.path.join(self.base_dir, "Systemdaten")
-                        if os.path.exists(sys_dir):
-                            for root, dirs, files in os.walk(sys_dir):
+
+                        # Systemdaten/ (außer buchhaltung.db, Secrets, WAL/SHM)
+                        if os.path.exists(self.system_dir):
+                            for root, dirs, files in os.walk(self.system_dir):
+                                dirs[:] = [d for d in dirs if d.lower() not in _BACKUP_EXCLUDE_DIRS]
                                 for f in files:
                                     full_path = os.path.join(root, f)
                                     rel_path = os.path.relpath(full_path, self.base_dir)
+                                    if rel_path.replace("\\", "/").lower() == "systemdaten/buchhaltung.db":
+                                        continue
+                                    if _is_excluded_from_backup(rel_path, f):
+                                        continue
                                     zf.write(full_path, arcname=rel_path)
-                                    
-                        # 3. config.json (falls vorhanden)
+
+                        # config.json (falls vorhanden, garantiert ohne Klartext-Keys)
                         cfg_file = os.path.join(self.base_dir, "config.json")
                         if os.path.exists(cfg_file):
-                            zf.write(cfg_file, arcname="config.json")
-                            
-                    logger.info(f"\n✅ Backup erfolgreich erstellt unter:\n{backup_path}")
-                    return True, backup_path
-                except Exception as e:
-                    logger.error(f"\n❌ Fehler beim Backup: {e}")
-                    raise e
-                    
-            future = self.executor.submit(_backup_thread)
-            
-            if on_finish:
-                def _done_callback(f):
-                    success = False
-                    res = ""
-                    try:
-                        success, res = f.result()
-                    except Exception as err:
-                        success = False
-                        res = str(err)
-                        
-                    try:
-                        import inspect
-                        sig = inspect.signature(on_finish)
-                        if len(sig.parameters) >= 2:
-                            on_finish(success, res)
-                        elif len(sig.parameters) == 1:
-                            on_finish(success)
-                        else:
-                            on_finish()
-                    except Exception:
-                        try:
-                            on_finish(success, res)
-                        except Exception:
-                            on_finish()
+                            import json
 
-                future.add_done_callback(_done_callback)
+                            with open(cfg_file, "r", encoding="utf-8") as cf:
+                                cfg_data = json.load(cf)
+                            if isinstance(cfg_data, dict):
+                                cfg_data.pop("gemini_api_key", None)
+                                cfg_data.pop("api_key", None)
+                                zf.writestr("config.json", json.dumps(cfg_data, indent=4, ensure_ascii=False))
+
+                    self.db.log_audit(action="backup_created", details=f"Backup erstellt: {os.path.basename(backup_path)}")
+                    logger.info("\nBackup erfolgreich erstellt unter:\n%s", backup_path)
+                    return True, backup_path
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            future = self.executor.submit(_backup_thread)
+
+            def _done(f):
+                try:
+                    success, res = f.result()
+                except Exception as err:
+                    success, res = False, str(err)
+                _invoke_callback(on_finish, success, res)
+
+            future.add_done_callback(_done)
             future.add_done_callback(self._future_error_handler)
             return True
         except Exception as e:
-            logger.error(f"Fehler beim Initialisieren des Backups: {e}")
-            if on_finish:
-                try:
-                    on_finish(False, str(e))
-                except Exception:
-                    pass
+            logger.error("Fehler beim Initialisieren des Backups: %s", e)
+            _invoke_callback(on_finish, False, str(e))
             return False
 
-    def get_available_backups(self):
-        """Gibt eine Liste aller verfügbaren Backups im Backups-Ordner zurück (neueste zuerst)."""
-        base_dir = getattr(self, 'base_dir', os.path.dirname(os.path.abspath(self.base_kunden_dir)))
-        backup_dir = os.path.join(base_dir, "Backups")
+    def get_available_backups(self) -> List[dict]:
+        backup_dir = os.path.join(self.base_dir, "Backups")
         if not os.path.exists(backup_dir):
             return []
-        files = [f for f in os.listdir(backup_dir) if f.endswith(".zip")]
         result = []
-        for f in files:
+        for f in os.listdir(backup_dir):
+            if not f.endswith(".zip"):
+                continue
             full_path = os.path.join(backup_dir, f)
             try:
                 stat = os.stat(full_path)
-                mtime = stat.st_mtime
-                size_kb = stat.st_size / 1024.0
-                formatted_time = time.strftime('%d.%m.%Y %H:%M:%S', time.localtime(mtime))
-                result.append({
-                    "filename": f,
-                    "path": full_path,
-                    "mtime": mtime,
-                    "formatted_time": formatted_time,
-                    "size_kb": size_kb
-                })
+                result.append(
+                    {
+                        "filename": f,
+                        "path": full_path,
+                        "mtime": stat.st_mtime,
+                        "formatted_time": time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(stat.st_mtime)),
+                        "size_kb": stat.st_size / 1024.0,
+                    }
+                )
             except Exception:
                 pass
         result.sort(key=lambda x: x["mtime"], reverse=True)
         return result
 
-    def restore_backup(self, zip_path, on_finish=None):
-        """Stellt ein Backup aus einer ZIP-Datei vollständig wieder her."""
+    def restore_backup(self, zip_path: str, on_finish: Optional[Callable] = None) -> bool:
         try:
             if not os.path.exists(zip_path):
                 raise FileNotFoundError(f"Backup-Datei nicht gefunden: {zip_path}")
 
-            base_dir = getattr(self, 'base_dir', os.path.dirname(os.path.abspath(self.base_kunden_dir)))
-
             def _restore_thread():
-                import zipfile
+                logger.info("\nStarte Wiederherstellung aus %s...", zip_path)
+                # Zip-Slip-Prüfung VOR dem Schließen der DB!
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    target_abs = os.path.abspath(self.base_dir)
+                    for member in zf.infolist():
+                        member_path = os.path.abspath(os.path.join(target_abs, member.filename))
+                        if os.path.commonpath([target_abs, member_path]) != target_abs:
+                            raise ValueError(f"Unsicherer Pfad im Backup-Archiv: {member.filename}")
+
+                self.db.close()
                 try:
-                    logger.info(f"\nStarte Wiederherstellung aus {zip_path}...")
+                    # Alte WAL/SHM-Dateien entfernen, damit wiederhergestellte DB sauber öffnet
+                    for suffix in ("-wal", "-shm"):
+                        p = self.db_path + suffix
+                        if os.path.exists(p):
+                            os.remove(p)
 
-                    # 1. DB Session trennen
-                    if hasattr(self, 'session') and self.session:
-                        try:
-                            bind = self.session.get_bind()
-                            self.session.close()
-                            if bind:
-                                bind.dispose()
-                        except Exception:
-                            pass
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        _safe_extract_zip(zf, self.base_dir)
+                finally:
+                    self.db.reinit()
 
-                    # 2. ZIP entpacken
-                    with zipfile.ZipFile(zip_path, 'r') as zf:
-                        zf.extractall(base_dir)
-
-                    # 3. DB Session neu initialisieren
-                    db_path = os.path.join(self.base_kunden_dir, "kunden.db")
-                    self.session = init_db(db_path)
-
-                    logger.info(f"\n✅ Backup erfolgreich wiederhergestellt aus:\n{zip_path}")
-                    return True, zip_path
-                except Exception as e:
-                    logger.error(f"\n❌ Fehler bei der Wiederherstellung: {e}")
-                    try:
-                        db_path = os.path.join(self.base_kunden_dir, "kunden.db")
-                        self.session = init_db(db_path)
-                    except Exception:
-                        pass
-                    raise e
+                self.db.log_audit(action="backup_restored", details=f"Wiederhergestellt aus: {os.path.basename(zip_path)}")
+                logger.info("\nBackup erfolgreich wiederhergestellt aus:\n%s", zip_path)
+                return True, zip_path
 
             future = self.executor.submit(_restore_thread)
 
-            if on_finish:
-                def _done_callback(f):
-                    success = False
-                    res = ""
-                    try:
-                        success, res = f.result()
-                    except Exception as err:
-                        success = False
-                        res = str(err)
+            def _done(f):
+                try:
+                    success, res = f.result()
+                except Exception as err:
+                    success, res = False, str(err)
+                _invoke_callback(on_finish, success, res)
 
-                    try:
-                        import inspect
-                        sig = inspect.signature(on_finish)
-                        if len(sig.parameters) >= 2:
-                            on_finish(success, res)
-                        elif len(sig.parameters) == 1:
-                            on_finish(success)
-                        else:
-                            on_finish()
-                    except Exception:
-                        try:
-                            on_finish(success, res)
-                        except Exception:
-                            on_finish()
-
-                future.add_done_callback(_done_callback)
+            future.add_done_callback(_done)
             future.add_done_callback(self._future_error_handler)
             return True
         except Exception as e:
-            logger.error(f"Fehler beim Initialisieren der Wiederherstellung: {e}")
-            if on_finish:
-                try:
-                    on_finish(False, str(e))
-                except Exception:
-                    pass
+            logger.error("Fehler beim Initialisieren der Wiederherstellung: %s", e)
+            _invoke_callback(on_finish, False, str(e))
             return False
 
-    def cancel_task(self):
-        logger.info("\\n[!] Abbruch angefordert! Die aktuelle Verarbeitung wird nach dem laufenden Batch beendet und gespeichert.")
-        if Buchung_KI:
-            Buchung_KI.cancel_requested = True
+    # ------------------------------------------------------------------
+    # TASK-AUSFÜHRUNG (THREAD-SICHER)
+    # ------------------------------------------------------------------
+    def cancel_task(self) -> None:
+        if self._active_cancel_event and not self._active_cancel_event.is_set():
+            logger.info("\n[!] Abbruch angefordert! Die aktuelle Verarbeitung wird nach dem laufenden Batch beendet.")
+            self._active_cancel_event.set()
 
-
-    def process_paths(self, paths, active_tool, current_client, on_start=None, on_finish=None):
+    def process_paths(
+        self,
+        paths: List[str],
+        active_tool: str,
+        current_client: Optional[str],
+        on_start: Optional[Callable] = None,
+        on_finish: Optional[Callable] = None,
+        progress_callback: Optional[Callable[[int], None]] = None,
+    ) -> None:
         if not current_client or current_client == "Kein Kunde":
-            logger.error("\\n❌ Bitte wähle zuerst einen Kunden in der Seitenleiste aus!")
+            logger.error("\nBitte wähle zuerst einen Kunden in der Seitenleiste aus!")
             return
-            
-        logger.info(f"\\n--- Starte Verarbeitung für Kunde: {current_client} ({len(paths)} Elemente erkannt) ---")
-        client_dir = os.path.join(self.base_kunden_dir, current_client)
+
+        logger.info("\n--- Starte Verarbeitung für Kunde: %s (%d Elemente erkannt) ---", current_client, len(paths))
+        client_dir = self.get_client_dir(current_client)
         output_dir = os.path.join(client_dir, "Buchhaltung")
         nutzerdaten_dir = os.path.join(client_dir, "Nutzerdaten")
-        
-        func = None
-        if active_tool == 'buchung_erstellen':
-            func = run_conversion
-        elif active_tool == 'xml_to_excel':
-            func = run_xml_to_excel
-        elif active_tool == 'csv_to_excel':
-            func = run_csv_to_excel
+        os.makedirs(output_dir, exist_ok=True)
+        os.makedirs(nutzerdaten_dir, exist_ok=True)
 
-                
-        if func:
-            future = self.executor.submit(self._run_task_thread, paths, output_dir, nutzerdaten_dir, func, on_start)
-            
-            # Chain the finish callback and error handler
-            def done_callback(f):
-                if on_finish:
-                    # Execute on_finish (which is a GUI callback) - ideally should be threaded back to main thread by UI, but tkinter allows basic stuff
-                    on_finish()
-                self._future_error_handler(f)
-                
-            future.add_done_callback(done_callback)
-        else:
-            logger.error(f"Fehler: Tool {active_tool} konnte nicht geladen werden.")
+        tool_map = {
+            "buchung_erstellen": booking_engine.run_conversion,
+            "xml_to_excel": xml_exporter.run_conversion,
+            "csv_to_excel": csv_exporter.run_conversion,
+        }
+        func = tool_map.get(active_tool)
+        if not func:
+            logger.error("Fehler: Unbekanntes Tool '%s'.", active_tool)
+            return
 
-    def _future_error_handler(self, future):
+        cancel_event = threading.Event()
+        self._active_cancel_event = cancel_event
+        cfg = dict(self.config_manager.config) if self.config_manager else {}
+        provider = build_ollama_provider_from_config(cfg) if active_tool == "buchung_erstellen" else None
+
+        def _worker():
+            _invoke_callback(on_start)
+            generated: List[str] = []
+            try:
+                if active_tool == "buchung_erstellen":
+                    generated = func(
+                        paths,
+                        output_dir=output_dir,
+                        nutzerdaten_dir=nutzerdaten_dir,
+                        db=self.db,
+                        client_name=current_client,
+                        config=cfg,
+                        provider=provider,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_callback,
+                    )
+                elif active_tool == "xml_to_excel":
+                    generated = func(
+                        paths,
+                        output_dir=output_dir,
+                        nutzerdaten_dir=nutzerdaten_dir,
+                        db=self.db,
+                        client_name=current_client,
+                        config=cfg,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_callback,
+                    )
+                else:
+                    generated = func(
+                        paths,
+                        output_dir=output_dir,
+                        nutzerdaten_dir=nutzerdaten_dir,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_callback,
+                    )
+
+                if cancel_event.is_set():
+                    logger.warning("\nVerarbeitung wurde vorzeitig abgebrochen. Bisherige Ergebnisse wurden gespeichert.")
+                else:
+                    logger.info("\nVerarbeitung abgeschlossen.")
+                return True, generated, ""
+            except Exception as e:
+                logger.error("\nEin unerwarteter Fehler ist aufgetreten: %s", e)
+                return False, generated, str(e)
+
+        future = self.executor.submit(_worker)
+
+        def _done(f):
+            try:
+                success, generated, err = f.result()
+            except Exception as e:
+                success, generated, err = False, [], str(e)
+            _invoke_callback(on_finish, success, generated, err)
+            self._future_error_handler(f)
+
+        future.add_done_callback(_done)
+
+    def _future_error_handler(self, future) -> None:
         try:
             future.result()
         except Exception as e:
-            logger.error(f"\\n❌ Unerwarteter Thread-Fehler: {e}")
-
-    def _run_task_thread(self, paths, output_dir, nutzerdaten_dir, func, on_start):
-        try:
-            if Buchung_KI:
-                Buchung_KI.cancel_requested = False
-
-                
-            if on_start:
-                on_start()
-
-            func(paths, output_dir=output_dir, nutzerdaten_dir=nutzerdaten_dir)
-            
-            if Buchung_KI and getattr(Buchung_KI, 'cancel_requested', False):
-                logger.warning("\\n⚠️ Verarbeitung wurde vorzeitig abgebrochen. Die bisherigen Ergebnisse wurden gespeichert.")
-            else:
-                logger.info("\\n✅ Verarbeitung abgeschlossen.")
-                
-        except Exception as e:
-            logger.error(f"\\n❌ Ein unerwarteter Fehler ist in der Task-Ausführung aufgetreten: {e}")
-            raise e
+            logger.error("\nUnerwarteter Thread-Fehler: %s", e)

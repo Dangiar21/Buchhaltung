@@ -7,38 +7,24 @@ import shutil
 from typing import Dict, List, Any, Optional, Tuple
 import pandas as pd
 
-# Gemini models waterfall
-GEMINI_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash"
-]
+from src.core.llm_provider import LLMProvider, LLMProviderError
+from src.core.text_utils import get_project_root
+
+BEGRIFFE_JSON_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "begriffe": {
+            "type": "array",
+            "items": {"type": "string"},
+        }
+    },
+    "required": ["begriffe"],
+}
+
 
 def get_base_dir() -> str:
     """Gibt das Root-Verzeichnis der Anwendung zurück."""
-    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-def get_gemini_api_key() -> Optional[str]:
-    """Holt den Gemini API-Key sicher aus dem Keyring oder aus config.json."""
-    try:
-        import keyring
-        key = keyring.get_password("BuchhaltungApp", "GeminiAPI")
-        if key:
-            return key
-    except Exception:
-        pass
-        
-    try:
-        base_dir = get_base_dir()
-        config_path = os.path.join(base_dir, "config.json")
-        if os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                return cfg.get("gemini_api_key")
-    except Exception:
-        pass
-    return None
+    return get_project_root()
 
 
 def clean_str(val: Any) -> str:
@@ -435,59 +421,13 @@ def parse_booking_excel(
     }
 
 
-async def call_gemini_json(
-    client,
-    system_instruction: str,
-    prompt_text: str,
-    temperature: float = 0.1,
-    max_retries: int = 10
-) -> Optional[Any]:
-    """Führt einen API-Aufruf an Gemini mit strukturiertem JSON-Output und Fallback durch."""
-    from google.genai import types
-
-    for model_name in GEMINI_MODELS:
-        for attempt in range(max_retries):
-            try:
-                def _call():
-                    return client.models.generate_content(
-                        model=model_name,
-                        contents=prompt_text,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            response_mime_type="application/json",
-                            temperature=temperature,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        ),
-                    )
-                response = await asyncio.to_thread(_call)
-                raw_text = response.text
-                raw_text = re.sub(r"^```json\s*", "", raw_text, flags=re.IGNORECASE)
-                raw_text = re.sub(r"```\s*$", "", raw_text)
-                return json.loads(raw_text.strip())
-            except Exception as e:
-                err_msg = str(e).lower()
-                if "429" in err_msg or "quota" in err_msg or "resourceexhausted" in err_msg:
-                    if "per minute" in err_msg:
-                        await asyncio.sleep(15)
-                        continue
-                    # Tageslimit -> Nächstes Modell im Wasserfall
-                    break
-                if attempt < 3:
-                    await asyncio.sleep(2)
-                else:
-                    break
-    return None
-
-
 async def synthesize_terms_for_chunk(
-    client,
+    provider: LLMProvider,
     konto_name: str,
-    chunk: List[Dict[str, str]]
+    chunk: List[Dict[str, str]],
+    model: Optional[str] = None,
 ) -> List[str]:
-    """
-    Stufe 1: Generalisiert bis zu 50 Rechnungsbeschreibungen eines Kontos
-    in prägnante Überbegriffe.
-    """
+    """Stufe 1: Generalisiert bis zu 25 Rechnungsbeschreibungen eines Kontos in Überbegriffe (lokal via Ollama)."""
     sys_instruction = (
         "Du bist ein Experte für Buchhaltung und FIBU-Kontenpläne im italienischen SDI-Standard (Südtirol, zweisprachig DE & IT).\n"
         "Deine Aufgabe ist es, Rechnungs-Artikelbeschreibungen zu analysieren und prägnante, allgemeine Überbegriffe bzw. "
@@ -496,13 +436,15 @@ async def synthesize_terms_for_chunk(
         "1. Wandle spezifische Produkt- oder Markennamen in allgemeine Gattungsbegriffe um (z.B. aus 'HP LaserJet CE285A Schwarz' wird 'Toner & Druckerpatronen', aus 'Würth Holzschraube 4x40' wird 'Schrauben & Holzverbindungsmittel').\n"
         "2. Keine Modellnummern, Seriennummern, Abmessungen oder Einzelfirmen.\n"
         "3. Berücksichtige die Sprache der Eingaben: Antworte in Deutsch und/oder Italienisch, je nachdem wie die Rechnungen formuliert sind.\n"
-        "4. Antworte AUSSCHLIESSLICH als valides JSON-Array von Strings, z. B. [\"Begriff 1\", \"Begriff 2\"]."
+        "4. Antworte AUSSCHLIESSLICH mit dem geforderten JSON-Objekt {\"begriffe\": [\"Begriff 1\", \"Begriff 2\"]}."
     )
 
-    items_text = "\n".join([
-        f"- {item['beschreibung']}" + (f" (Lieferant: {item['lieferant']})" if item.get('lieferant') else "")
-        for item in chunk
-    ])
+    items_text = "\n".join(
+        [
+            f"- {item['beschreibung']}" + (f" (Lieferant: {item['lieferant']})" if item.get("lieferant") else "")
+            for item in chunk
+        ]
+    )
 
     prompt = (
         f"KONTO: {konto_name}\n\n"
@@ -510,27 +452,38 @@ async def synthesize_terms_for_chunk(
         "Formuliere daraus 3 bis 10 treffende, verallgemeinerte Überbegriffe/Kategorien für dieses Konto."
     )
 
-    res = await call_gemini_json(client, sys_instruction, prompt)
+    try:
+        res = await provider.chat_json(
+            system_prompt=sys_instruction,
+            user_prompt=prompt,
+            json_schema=BEGRIFFE_JSON_SCHEMA,
+            model=model,
+            temperature=0.1,
+        )
+    except LLMProviderError:
+        return []
+
+    if isinstance(res, dict) and isinstance(res.get("begriffe"), list):
+        return [str(x).strip() for x in res["begriffe"] if str(x).strip()]
     if isinstance(res, list):
         return [str(x).strip() for x in res if str(x).strip()]
-    elif isinstance(res, dict) and "begriffe" in res:
-        return [str(x).strip() for x in res["begriffe"] if str(x).strip()]
     return []
 
 
 async def clean_and_deduplicate_konto_terms(
-    client,
+    provider: LLMProvider,
     konto_name: str,
     existing_terms: List[str],
     raw_proposed_terms: List[str],
-    max_limit: int = 20
+    max_limit: int = 20,
+    model: Optional[str] = None,
 ) -> List[str]:
-    """
-    Stufe 2: Bereinigt, dedupliziert und filtert die gesammelten Vorschläge.
-    Gleicht sie mit existierenden Beispielen im Kontenplan ab und begrenzt
-    die Gesamtzahl auf max_limit (Standard: 20).
-    """
+    """Stufe 2: Bereinigt, dedupliziert und filtert die gesammelten Vorschläge (lokal via Ollama)."""
     if not raw_proposed_terms:
+        return []
+
+    max_allowed = max(0, max_limit - len(existing_terms))
+    if max_allowed == 0:
         return []
 
     sys_instruction = (
@@ -540,23 +493,32 @@ async def clean_and_deduplicate_konto_terms(
         "2. Entferne Vorschläge, die inhaltlich bereits durch bestehende Beispiele abgedeckt sind.\n"
         "3. Entferne unpassende, zu generische (z.B. 'Dienstleistung' oder 'Produkt') oder triviale Begriffe.\n"
         f"4. Begrenze das Gesamtergebnis so, dass bestehende Beispiele + neue Vorschläge maximal {max_limit} nicht überschreiten.\n"
-        "5. Antworte AUSSCHLIESSLICH als JSON-Array der NEUEN, zu ergänzenden Begriffe (Strings)."
+        "5. Antworte AUSSCHLIESSLICH mit dem geforderten JSON-Objekt {\"begriffe\": [\"...\"]}."
     )
 
     prompt = (
         f"KONTO: {konto_name}\n\n"
         f"BEREITS IM KONTENPLAN VORHANDEN:\n{json.dumps(existing_terms, ensure_ascii=False)}\n\n"
         f"NEUE VORSCHLÄGE AUS BUCHUNGEN:\n{json.dumps(raw_proposed_terms, ensure_ascii=False)}\n\n"
-        f"Gib maximal {max(1, max_limit - len(existing_terms))} hochwertige, NEUE Ergänzungsbegriffe zurück."
+        f"Gib maximal {max_allowed} hochwertige, NEUE Ergänzungsbegriffe zurück."
     )
 
-    res = await call_gemini_json(client, sys_instruction, prompt)
+    try:
+        res = await provider.chat_json(
+            system_prompt=sys_instruction,
+            user_prompt=prompt,
+            json_schema=BEGRIFFE_JSON_SCHEMA,
+            model=model,
+            temperature=0.1,
+        )
+    except LLMProviderError:
+        return raw_proposed_terms[:max_allowed]
+
+    if isinstance(res, dict) and isinstance(res.get("begriffe"), list):
+        return [str(x).strip() for x in res["begriffe"] if str(x).strip()][:max_allowed]
     if isinstance(res, list):
-        cleaned = [str(x).strip() for x in res if str(x).strip()]
-        # Sicherstellen dass max_limit nicht überschritten wird
-        max_allowed = max(0, max_limit - len(existing_terms))
-        return cleaned[:max_allowed]
-    return raw_proposed_terms[:max(1, max_limit - len(existing_terms))]
+        return [str(x).strip() for x in res if str(x).strip()][:max_allowed]
+    return raw_proposed_terms[:max_allowed]
 
 
 def extract_existing_examples_from_desc(desc: str) -> List[str]:

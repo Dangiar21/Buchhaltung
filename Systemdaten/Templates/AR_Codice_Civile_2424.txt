@@ -1,2 +1,20 @@
-- Konto 3200: Waren / Material
-- Konto 4000: Umsatzerlöse
+200 / 401001 – Warenerlöse Inland / Ricavi vendita merci Italia
+(Z. B. Verkauf Handelswaren, Lebensmittel, Produkte Inland, vendita merci, prodotti Italia)
+
+200 / 401002 – Warenerlöse EU / Cessioni intracomunitarie merci UE
+(Z. B. Innergemeinschaftliche Lieferungen, Reverse Charge / N3.2, cessione intra-UE)
+
+200 / 401003 – Warenerlöse Export (Drittland) / Esportazioni merci extra-UE
+(Z. B. Ausfuhrlieferung Schweiz/Drittland, N3.1, esportazione extra-UE)
+
+200 / 402001 – Erlöse aus Dienstleistungen / Ricavi per prestazioni di servizi
+(Z. B. Beratung, Montage, Service, Wartung, Reparaturleistungen, prestazione di servizi, consulenza, mano d'opera)
+
+200 / 403001 – Weiterbelastungen & Nebenerlöse / Rimborsi spese e ricavi accessori
+(Z. B. Versandkosten weiterberechnet, Frachterlöse, Spesen, rimborso spese trasporto, addebito bollo)
+
+200 / 404001 – Stempelmarken Weiterbelastung / Rimborso marca da bollo
+(Z. B. Marca da bollo, Stempelgebühr auf Ausgangsrechnung)
+
+200 / 405001 – Erlösschmälerungen, Rabatte & Boni / Abbuoni, sconti e resi su vendite
+(Z. B. Gutschriften, Skonto, Mengenrabatt, Rücksendungen, nota di credito, sconto, reso)

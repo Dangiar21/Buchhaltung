@@ -23,5 +23,17 @@
   "restore_confirm_title": "Achtung: Backup wiederherstellen?",
   "restore_confirm_msg": "Möchtest du wirklich den Datenstand aus folgendem Backup wiederherstellen?\n\n{filename}\n\n⚠️ ACHTUNG: Alle aktuellen Daten (Rechnungen, Kunden, gelernter KI-Cache) werden dabei durch den Stand des Backups überschrieben!",
   "btn_restore": "Wiederherstellen",
-  "btn_browse_backup": "📁 Andere ZIP-Datei auswählen..."
+  "btn_browse_backup": "📁 Andere ZIP-Datei auswählen...",
+  "onedrive_warning": "⚠️ Datenschutz-Hinweis: Das Datenverzeichnis liegt in OneDrive. Lege echte Mandantendaten am besten in einen rein lokalen Ordner (z. B. C:\\BuchhaltungDaten).",
+  "local_ai_badge": "100 % Lokal (Ollama)",
+  "ollama_test_btn": "🔌 Verbindung testen & Modelle laden",
+  "ollama_local_ok": "Lokal – Rechnungsdaten verlassen diesen PC nicht.",
+  "ollama_remote_warn": "Achtung: Diese URL ist nicht localhost/127.0.0.1! Prüfe Datenschutz & AVV/DPA.",
+  "btn_rename_client": "Umbenennen...",
+  "btn_delete_client": "Kunde löschen",
+  "btn_invoice_preview": "Rechnungsvorschau",
+  "btn_rules_bpoint": "Regeln & B.Point",
+  "btn_audit_log": "📜 Audit-Log",
+  "chk_skip_duplicates": "Dubletten automatisch überspringen",
+  "chk_bpoint_export": "Automatischer B.Point-CSV-Export"
 }

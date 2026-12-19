@@ -2,17 +2,22 @@
 Kunden/*
 !Kunden/.gitkeep
 
-# Ignoriere sensible API Keys
+# Ignoriere sensible API Keys & lokale Datenbanken
 Systemdaten/gemini_api_key.txt
 .env
 *.env
 Systemdaten/*.env
 Systemdaten/*.db
 *.db
+*.db-wal
+*.db-shm
 
-# Ignoriere Python Caches
+# Ignoriere Python Caches & virtuelle Umgebungen
 **/__pycache__/
 *.pyc
+.venv/
+venv/
+.pytest_cache/
 
 # Ignoriere temporäre/generierte Excel-Dateien, aber behalte die Systemdaten-Regeln
 **/Excel_Sammlung/
@@ -20,6 +25,9 @@ Systemdaten/*.db
 **/Excel_Sammlung/*.xlsx
 *.xlsx
 !Systemdaten/*.xlsx
+
+# Ignoriere Kontenplan-Backups
+Systemdaten/Templates/*.backup_*
 
 # Laufzeitdaten
 app.log

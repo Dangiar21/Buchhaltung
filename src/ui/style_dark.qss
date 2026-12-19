@@ -164,7 +164,7 @@ QLineEdit:focus, QSpinBox:focus {
 }
 
 #CardTitle {
-    color: #1e1e1e;
+    color: #ffffff;
     font-size: 12pt;
     font-weight: bold;
 }

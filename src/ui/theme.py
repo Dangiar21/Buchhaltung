@@ -1,6 +1,16 @@
 import os
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtGui import QPalette, QColor
+from PyQt6.QtGui import QPalette, QColor, QFont
+
+
+def ui_font(point_size: int = -1, bold: bool = False) -> QFont:
+    """Erzeugt eine Schriftart auf Basis der System-Standardschrift (vermeidet 'MS Sans Serif'-Fallback unter Windows/Qt6)."""
+    font = QFont()
+    if point_size > 0:
+        font.setPointSize(point_size)
+    if bold:
+        font.setBold(True)
+    return font
 
 def get_light_palette():
     palette = QPalette()
