@@ -8,10 +8,10 @@ from PyQt6.QtWidgets import (
     QComboBox, QRadioButton, QButtonGroup, QFileDialog, QFrame,
     QProgressBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QMessageBox, QStackedWidget, QWidget, QAbstractItemView,
-    QLineEdit, QInputDialog
+    QInputDialog
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtGui import QColor
 import qtawesome as qta
 
 from src.core.kontenplan_learner import (
@@ -22,8 +22,10 @@ from src.core.kontenplan_learner import (
     parse_booking_excel,
     synthesize_terms_for_chunk,
 )
-from src.core.llm_provider import build_ollama_provider_from_config
+from src.core.llm_provider import build_llm_provider_from_config
+from src.core.privacy import build_pii_blocklist
 from src.ui.kontenplan_editor import parse_kontenplan
+from src.ui.theme import ui_font
 
 
 class LearnerWorker(QThread):
@@ -41,6 +43,7 @@ class LearnerWorker(QThread):
         col_desc: Optional[str] = None,
         col_supplier: Optional[str] = None,
         config: Optional[dict] = None,
+        pii_blocklist: Optional[List[str]] = None,
     ):
         super().__init__()
         self.excel_path = excel_path
@@ -51,6 +54,7 @@ class LearnerWorker(QThread):
         self.col_desc = col_desc
         self.col_supplier = col_supplier
         self.config = config or {}
+        self.pii_blocklist = list(pii_blocklist) if pii_blocklist else []
         self.is_cancelled = False
 
     def cancel(self):
@@ -100,73 +104,93 @@ class LearnerWorker(QThread):
                     "existing_examples": existing_examples
                 }
 
-        # 3. Lokalen Ollama-Provider prüfen & initialisieren
-        provider = build_ollama_provider_from_config(self.config)
+        # 3. KI-Provider (Ollama lokal oder optionale Cloud-API) prüfen & initialisieren
+        provider = build_llm_provider_from_config(self.config)
+        is_cloud = bool(getattr(provider, "is_cloud", False))
+        if is_cloud and not bool(self.config.get("api_privacy_confirmed", False)):
+            self.error_signal.emit(
+                "Cloud-API ist ausgewählt, aber der Datenschutz-Hinweis wurde in den Einstellungen "
+                "noch nicht bestätigt.\n\nBitte zuerst bestätigen oder auf Ollama (lokal) umstellen."
+            )
+            return
         model_name = provider.default_model
         ok, health_msg = provider.check_health(required_model=model_name)
         if not ok:
-            self.error_signal.emit(f"Lokale KI (Ollama) nicht bereit:\n\n{health_msg}")
+            self.error_signal.emit(f"KI-Provider nicht bereit:\n\n{health_msg}")
             return
 
         results = {}
         total_konten = len(items_by_konto)
         current_idx = 0
 
-        # 4. Pro Konto in 25er Batches lokal analysieren
-        for konto_key, items in items_by_konto.items():
-            if self.is_cancelled:
-                return
-
-            current_idx += 1
-            pct = 10 + int((current_idx / total_konten) * 80)
-            self.progress_signal.emit(
-                pct,
-                f"Analysiere Konto {current_idx}/{total_konten}: {konto_key} ({len(items)} Positionen)...",
-            )
-
-            matched_existing_info = None
-            for ex_k, info in existing_konten_map.items():
-                if konto_key.lower() in ex_k.lower() or ex_k.lower() in konto_key.lower():
-                    matched_existing_info = info
-                    break
-                nums_input = re.findall(r"\d{4,}", konto_key)
-                nums_existing = re.findall(r"\d{4,}", ex_k)
-                if nums_input and nums_existing and nums_input[-1] == nums_existing[-1]:
-                    matched_existing_info = info
-                    break
-
-            existing_examples = matched_existing_info["existing_examples"] if matched_existing_info else []
-            is_new_konto = matched_existing_info is None
-
-            chunk_size = 25
-            raw_proposed_terms = []
-            for i in range(0, len(items), chunk_size):
+        # 4. Pro Konto in 25er Batches analysieren (mit gemeinsamer HTTP-Keep-Alive-Session)
+        async with provider:
+            for konto_key, items in items_by_konto.items():
                 if self.is_cancelled:
                     return
-                chunk = items[i : i + chunk_size]
-                terms = await synthesize_terms_for_chunk(provider, konto_key, chunk, model=model_name)
-                raw_proposed_terms.extend(terms)
 
-            if raw_proposed_terms:
-                cleaned_terms = await clean_and_deduplicate_konto_terms(
-                    provider=provider,
-                    konto_name=konto_key,
-                    existing_terms=existing_examples,
-                    raw_proposed_terms=raw_proposed_terms,
-                    max_limit=20,
-                    model=model_name,
+                current_idx += 1
+                pct = 10 + int((current_idx / total_konten) * 80)
+                self.progress_signal.emit(
+                    pct,
+                    f"Analysiere Konto {current_idx}/{total_konten}: {konto_key} ({len(items)} Positionen)...",
                 )
-            else:
-                cleaned_terms = []
 
-            if cleaned_terms or is_new_konto:
-                results[konto_key] = {
-                    "is_new": is_new_konto,
-                    "account_name": matched_existing_info["name"] if matched_existing_info else "",
-                    "existing_examples": existing_examples,
-                    "proposed_terms": cleaned_terms,
-                    "item_count": len(items)
-                }
+                matched_existing_info = None
+                for ex_k, info in existing_konten_map.items():
+                    if konto_key.lower() in ex_k.lower() or ex_k.lower() in konto_key.lower():
+                        matched_existing_info = info
+                        break
+                    nums_input = re.findall(r"\d{4,}", konto_key)
+                    nums_existing = re.findall(r"\d{4,}", ex_k)
+                    if nums_input and nums_existing and nums_input[-1] == nums_existing[-1]:
+                        matched_existing_info = info
+                        break
+
+                existing_examples = matched_existing_info["existing_examples"] if matched_existing_info else []
+                is_new_konto = matched_existing_info is None
+
+                chunk_size = 25
+                raw_proposed_terms = []
+                for i in range(0, len(items), chunk_size):
+                    if self.is_cancelled:
+                        return
+                    chunk = items[i : i + chunk_size]
+                    send_sup = (
+                        self.target_typ == "ER" and bool(self.config.get("api_send_supplier_name", False))
+                        if is_cloud
+                        else True
+                    )
+                    terms = await synthesize_terms_for_chunk(
+                        provider,
+                        konto_key,
+                        chunk,
+                        model=model_name,
+                        blocklist=self.pii_blocklist if is_cloud else None,
+                        send_supplier=send_sup,
+                    )
+                    raw_proposed_terms.extend(terms)
+
+                if raw_proposed_terms:
+                    cleaned_terms = await clean_and_deduplicate_konto_terms(
+                        provider=provider,
+                        konto_name=konto_key,
+                        existing_terms=existing_examples,
+                        raw_proposed_terms=raw_proposed_terms,
+                        max_limit=20,
+                        model=model_name,
+                    )
+                else:
+                    cleaned_terms = []
+
+                if cleaned_terms or is_new_konto:
+                    results[konto_key] = {
+                        "is_new": is_new_konto,
+                        "account_name": matched_existing_info["name"] if matched_existing_info else "",
+                        "existing_examples": existing_examples,
+                        "proposed_terms": cleaned_terms,
+                        "item_count": len(items)
+                    }
 
         self.progress_signal.emit(100, "Analyse abgeschlossen!")
         self.finished_signal.emit(results)
@@ -177,24 +201,26 @@ class DropZone(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("DropZone")
         self.setAcceptDrops(True)
-        self.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Sunken)
-        self.setStyleSheet("""
-            QFrame {
-                border: 2px dashed #3a7ebf;
-                border-radius: 8px;
-                background-color: rgba(58, 126, 191, 0.05);
-            }
-            QFrame:hover {
-                background-color: rgba(58, 126, 191, 0.12);
-            }
-        """)
+        self.setProperty("dragActive", "false")
+
+    def _set_drag_active(self, active: bool):
+        self.setProperty("dragActive", "true" if active else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
+            self._set_drag_active(True)
             event.acceptProposedAction()
 
+    def dragLeaveEvent(self, event):
+        self._set_drag_active(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event):
+        self._set_drag_active(False)
         for url in event.mimeData().urls():
             fpath = url.toLocalFile()
             if fpath.lower().endswith(('.xlsx', '.xls')):
@@ -230,11 +256,22 @@ class KontenplanLearnerDialog(QDialog):
         self.worker: Optional[LearnerWorker] = None
         self.learned_results: Dict[str, Any] = {}
 
-        self.setWindowTitle("✨ KI-Beispiel-Generator für Kontenpläne")
+        self.setWindowTitle("KI-Beispiel-Generator für Kontenpläne")
         self.resize(940, 680)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
 
         self.init_ui()
+        if self.initial_file_path:
+            norm_path = os.path.normpath(self.initial_file_path)
+            parts = norm_path.split(os.sep)
+            base_name = os.path.basename(norm_path)
+            if "Templates" in parts and base_name.endswith(".txt") and base_name.startswith(("ER_", "AR_")):
+                tpl_name = base_name[3:-4].strip()
+                self.radio_global.setChecked(True)
+                idx_tpl = self.combo_templates.findText(tpl_name)
+                if idx_tpl >= 0:
+                    self.combo_templates.setCurrentIndex(idx_tpl)
+                self.on_target_scope_changed()
         self.update_target_path()
 
     def init_ui(self):
@@ -245,17 +282,17 @@ class KontenplanLearnerDialog(QDialog):
         # Header
         header_layout = QHBoxLayout()
         lbl_icon = QLabel()
-        lbl_icon.setPixmap(qta.icon('fa5s.magic', color='#3a7ebf').pixmap(36, 36))
+        lbl_icon.setPixmap(qta.icon('fa5s.magic', color='#3a7ebf').pixmap(34, 34))
         header_layout.addWidget(lbl_icon)
 
         header_text_layout = QVBoxLayout()
         lbl_title = QLabel("KI-Beispiel-Generator für Kontenpläne")
-        lbl_title.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+        lbl_title.setFont(ui_font(14, bold=True))
         lbl_sub = QLabel(
-            "Lerne hochwertige, verallgemeinerte Beispielbegriffe direkt aus realen Buchungen "
+            "Lerne verallgemeinerte Beispielbegriffe direkt aus realen Buchungen "
             "und reichere den Kontenplan automatisch an."
         )
-        lbl_sub.setStyleSheet("color: #71717a; font-size: 11px;")
+        lbl_sub.setStyleSheet("color: #64748b; font-size: 9.5pt;")
         header_text_layout.addWidget(lbl_title)
         header_text_layout.addWidget(lbl_sub)
         header_layout.addLayout(header_text_layout)
@@ -298,11 +335,12 @@ class KontenplanLearnerDialog(QDialog):
 
         # 1. Ziel-Auswahl Frame
         target_group = QFrame()
-        target_group.setStyleSheet("QFrame { background-color: rgba(255,255,255,0.03); border: 1px solid #3f3f46; border-radius: 6px; padding: 8px; }")
+        target_group.setObjectName("SectionCard")
         tgt_layout = QVBoxLayout(target_group)
+        tgt_layout.setContentsMargins(16, 14, 16, 14)
 
         lbl_tgt_title = QLabel("1. Ziel-Kontenplan auswählen:")
-        lbl_tgt_title.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        lbl_tgt_title.setFont(ui_font(11, bold=True))
         tgt_layout.addWidget(lbl_tgt_title)
 
         row1 = QHBoxLayout()
@@ -353,7 +391,7 @@ class KontenplanLearnerDialog(QDialog):
         row2.addWidget(self.combo_typ)
 
         self.lbl_target_path = QLabel("")
-        self.lbl_target_path.setStyleSheet("color: #a1a1aa; font-size: 10px;")
+        self.lbl_target_path.setStyleSheet("color: #64748b; font-size: 9pt;")
         row2.addSpacing(15)
         row2.addWidget(self.lbl_target_path)
         row2.addStretch()
@@ -363,7 +401,7 @@ class KontenplanLearnerDialog(QDialog):
 
         # 2. Excel Upload Frame
         lbl_up_title = QLabel("2. Buchungs-Excel auswählen (z. B. Gesammelte_Buchungen.xlsx):")
-        lbl_up_title.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        lbl_up_title.setFont(ui_font(11, bold=True))
         layout.addWidget(lbl_up_title)
 
         drop_zone = DropZone(self)
@@ -378,12 +416,12 @@ class KontenplanLearnerDialog(QDialog):
 
         lbl_drop_text = QLabel("Excel-Datei hierher ziehen oder durchsuchen...")
         lbl_drop_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_drop_text.setFont(QFont("Segoe UI", 10))
+        lbl_drop_text.setFont(ui_font(10))
         drop_layout.addWidget(lbl_drop_text)
 
         btn_browse = QPushButton(" Datei auswählen...")
-        btn_browse.setIcon(qta.icon('fa5s.folder-open', color='#ffffff'))
-        btn_browse.setFixedWidth(160)
+        btn_browse.setIcon(qta.icon('fa5s.folder-open', color='#475569'))
+        btn_browse.setFixedWidth(180)
         btn_browse.clicked.connect(self.browse_excel)
         drop_layout.addWidget(btn_browse, alignment=Qt.AlignmentFlag.AlignCenter)
 
@@ -397,7 +435,7 @@ class KontenplanLearnerDialog(QDialog):
 
         # File Info Label
         self.lbl_file_info = QLabel("Keine Datei ausgewählt.")
-        self.lbl_file_info.setStyleSheet("color: #71717a; font-style: italic;")
+        self.lbl_file_info.setStyleSheet("color: #64748b; font-style: italic;")
         layout.addWidget(self.lbl_file_info)
 
         layout.addStretch()
@@ -410,24 +448,10 @@ class KontenplanLearnerDialog(QDialog):
         btn_cancel.clicked.connect(self.reject)
         btn_bar.addWidget(btn_cancel)
 
-        self.btn_start = QPushButton("🚀 KI-Analyse & Beispiele generieren")
+        self.btn_start = QPushButton(" KI-Analyse & Beispiele generieren")
+        self.btn_start.setIcon(qta.icon('fa5s.magic', color='#ffffff'))
+        self.btn_start.setObjectName("PrimaryBtn")
         self.btn_start.setEnabled(False)
-        self.btn_start.setStyleSheet("""
-            QPushButton {
-                background-color: #2563eb;
-                color: white;
-                font-weight: bold;
-                padding: 7px 16px;
-                border-radius: 5px;
-            }
-            QPushButton:disabled {
-                background-color: #3f3f46;
-                color: #71717a;
-            }
-            QPushButton:hover:!disabled {
-                background-color: #1d4ed8;
-            }
-        """)
         self.btn_start.clicked.connect(self.start_processing)
         btn_bar.addWidget(self.btn_start)
 
@@ -436,17 +460,9 @@ class KontenplanLearnerDialog(QDialog):
 
     def _build_mapping_widget(self) -> QFrame:
         frame = QFrame()
-        frame.setObjectName("mappingFrame")
-        frame.setStyleSheet("""
-            QFrame#mappingFrame {
-                background-color: rgba(255, 255, 255, 0.03);
-                border: 1px solid #3f3f46;
-                border-radius: 6px;
-                padding: 10px;
-            }
-        """)
+        frame.setObjectName("SectionCard")
         f_layout = QVBoxLayout(frame)
-        f_layout.setContentsMargins(10, 10, 10, 10)
+        f_layout.setContentsMargins(14, 12, 14, 12)
         f_layout.setSpacing(10)
 
         # Header
@@ -455,7 +471,7 @@ class KontenplanLearnerDialog(QDialog):
         icon.setPixmap(qta.icon('fa5s.table', color='#3a7ebf').pixmap(15, 15))
         h_box.addWidget(icon)
         lbl = QLabel("Spalten- & Sheet-Zuordnung:")
-        lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        lbl.setFont(ui_font(10, bold=True))
         h_box.addWidget(lbl)
         h_box.addStretch()
         f_layout.addLayout(h_box)
@@ -515,12 +531,12 @@ class KontenplanLearnerDialog(QDialog):
         layout.addWidget(lbl_spinner)
 
         lbl_progress_title = QLabel("KI analysiert Buchungen...")
-        lbl_progress_title.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+        lbl_progress_title.setFont(ui_font(13, bold=True))
         lbl_progress_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(lbl_progress_title)
 
         self.lbl_progress_detail = QLabel("Initialisiere...")
-        self.lbl_progress_detail.setStyleSheet("color: #a1a1aa;")
+        self.lbl_progress_detail.setStyleSheet("color: #64748b;")
         self.lbl_progress_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.lbl_progress_detail)
 
@@ -551,7 +567,7 @@ class KontenplanLearnerDialog(QDialog):
         layout.setSpacing(10)
 
         self.lbl_review_summary = QLabel("")
-        self.lbl_review_summary.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self.lbl_review_summary.setFont(ui_font(11, bold=True))
         layout.addWidget(self.lbl_review_summary)
 
         # Tabelle
@@ -577,19 +593,23 @@ class KontenplanLearnerDialog(QDialog):
 
         # Toolbar
         bar = QHBoxLayout()
-        btn_sel_all = QPushButton("☑️ Alle auswählen")
+        btn_sel_all = QPushButton(" Alle auswählen")
+        btn_sel_all.setIcon(qta.icon("fa5s.check-square", color="#475569"))
         btn_sel_all.clicked.connect(lambda: self.set_all_checkboxes(True))
         bar.addWidget(btn_sel_all)
 
-        btn_desel_all = QPushButton("⬜ Alle abwählen")
+        btn_desel_all = QPushButton(" Alle abwählen")
+        btn_desel_all.setIcon(qta.icon("fa5s.square", color="#475569"))
         btn_desel_all.clicked.connect(lambda: self.set_all_checkboxes(False))
         bar.addWidget(btn_desel_all)
 
-        btn_add_term = QPushButton("➕ Begriff hinzufügen")
+        btn_add_term = QPushButton(" Begriff hinzufügen")
+        btn_add_term.setIcon(qta.icon("fa5s.plus", color="#475569"))
         btn_add_term.clicked.connect(self.add_term_to_selected)
         bar.addWidget(btn_add_term)
 
-        btn_delete_row = QPushButton("🗑️ Zeile verwerfen")
+        btn_delete_row = QPushButton(" Zeile verwerfen")
+        btn_delete_row.setIcon(qta.icon("fa5s.trash-alt", color="#475569"))
         btn_delete_row.clicked.connect(self.delete_selected_row)
         bar.addWidget(btn_delete_row)
 
@@ -599,17 +619,19 @@ class KontenplanLearnerDialog(QDialog):
         btn_back.clicked.connect(lambda: self.stacked.setCurrentIndex(0))
         bar.addWidget(btn_back)
 
-        self.btn_apply = QPushButton("💾 In Kontenplan übernehmen")
+        self.btn_apply = QPushButton(" In Kontenplan übernehmen")
+        self.btn_apply.setIcon(qta.icon("fa5s.save", color="#ffffff"))
         self.btn_apply.setStyleSheet("""
             QPushButton {
-                background-color: #16a34a;
+                background-color: #2e9e63;
                 color: white;
                 font-weight: bold;
-                padding: 7px 16px;
-                border-radius: 5px;
+                border: none;
+                padding: 8px 18px;
+                border-radius: 6px;
             }
             QPushButton:hover {
-                background-color: #15803d;
+                background-color: #258552;
             }
         """)
         self.btn_apply.clicked.connect(self.apply_results)
@@ -766,15 +788,15 @@ class KontenplanLearnerDialog(QDialog):
                     f"ℹ️ <b>{fname}</b> | Enthält Rohdaten ohne Buchungskonten.<br>"
                     "Tipp: Verwende für den KI-Beispiel-Generator eine kontierte Datei wie z. B. <i>Gesammelte_Buchungen.xlsx</i>."
                 )
-                self.lbl_file_info.setStyleSheet("color: #eab308; font-size: 11px;")
+                self.lbl_file_info.setStyleSheet("color: #d97706; font-size: 9.5pt;")
             else:
                 missing = []
                 if not col_konto: missing.append("Konto-Spalte")
                 if not col_desc: missing.append("Beschreibungs-Spalte")
                 self.lbl_file_info.setText(
-                    f"⚠️ <b>Zuordnung erforderlich:</b> Bitte wähle oben die {' und '.join(missing)} aus."
+                    f"<b>Zuordnung erforderlich:</b> Bitte wähle oben die {' und '.join(missing)} aus."
                 )
-                self.lbl_file_info.setStyleSheet("color: #eab308; font-size: 11px;")
+                self.lbl_file_info.setStyleSheet("color: #d97706; font-size: 9.5pt;")
             self.btn_start.setEnabled(False)
             return
 
@@ -791,19 +813,19 @@ class KontenplanLearnerDialog(QDialog):
             rows_cnt = summary["valid_rows"]
             if konten_cnt == 0:
                 self.lbl_file_info.setText(
-                    f"⚠️ <b>{fname}</b> | Keine Positionen mit Kontonummer gefunden. "
+                    f"<b>{fname}</b> | Keine Positionen mit Kontonummer gefunden. "
                     f"(Alle Konten leer oder als '???' markiert)"
                 )
-                self.lbl_file_info.setStyleSheet("color: #eab308; font-size: 11px;")
+                self.lbl_file_info.setStyleSheet("color: #d97706; font-size: 9.5pt;")
                 self.btn_start.setEnabled(False)
             else:
                 supplier_info = f" | Lieferant: <b>{col_supplier}</b>" if col_supplier else ""
                 self.lbl_file_info.setText(
-                    f"✅ <b>{fname}</b> | Sheet: <i>{sheet}</i> | "
+                    f"<b>{fname}</b> | Sheet: <i>{sheet}</i> | "
                     f"Konto: <b>{col_konto}</b> | Text: <b>{col_desc}</b>{supplier_info}<br>"
                     f"Erkannt: <b>{konten_cnt}</b> Konten mit <b>{rows_cnt}</b> Positionen bereit für KI-Analyse."
                 )
-                self.lbl_file_info.setStyleSheet("color: #22c55e; font-size: 11px;")
+                self.lbl_file_info.setStyleSheet("color: #16a34a; font-size: 9.5pt;")
                 self.btn_start.setEnabled(True)
         except Exception as e:
             self.lbl_file_info.setText(f"❌ Fehler bei der Analyse: {e}")
@@ -834,6 +856,14 @@ class KontenplanLearnerDialog(QDialog):
         self.lbl_progress_detail.setText("Starte KI-Batchverarbeitung...")
 
         cfg = dict(self.config_manager.config) if self.config_manager else {}
+        pii_blocklist: List[str] = []
+        client_name = self.combo_clients.currentText().strip() if self.radio_client.isChecked() else ""
+        if self.controller and hasattr(self.controller, "db") and client_name:
+            try:
+                client_data = self.controller.db.get_client(client_name)
+                pii_blocklist = build_pii_blocklist(client_name=client_name, client_data=client_data)
+            except Exception:
+                pii_blocklist = build_pii_blocklist(client_name=client_name)
         self.worker = LearnerWorker(
             excel_path=self.selected_excel_path,
             target_kontenplan_path=self.target_kontenplan_path,
@@ -843,6 +873,7 @@ class KontenplanLearnerDialog(QDialog):
             col_desc=col_desc,
             col_supplier=col_supplier,
             config=cfg,
+            pii_blocklist=pii_blocklist,
         )
         self.worker.progress_signal.connect(self.on_worker_progress)
         self.worker.finished_signal.connect(self.on_worker_finished)
@@ -896,7 +927,7 @@ class KontenplanLearnerDialog(QDialog):
             item_konto = QTableWidgetItem(title)
             item_konto.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             if is_new:
-                item_konto.setForeground(QColor("#eab308"))
+                item_konto.setForeground(QColor("#d97706"))
             item_konto.setData(Qt.ItemDataRole.UserRole, konto_key)
             self.table_review.setItem(row, 1, item_konto)
 
@@ -904,7 +935,7 @@ class KontenplanLearnerDialog(QDialog):
             existing = data.get("existing_examples", [])
             item_exist = QTableWidgetItem(", ".join(existing) if existing else "(Keine)")
             item_exist.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            item_exist.setForeground(QColor("#71717a"))
+            item_exist.setForeground(QColor("#64748b"))
             self.table_review.setItem(row, 2, item_exist)
 
             # Col 3: Neue Vorschläge (editierbar)

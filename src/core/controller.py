@@ -4,7 +4,6 @@ import fnmatch
 import inspect
 import logging
 import os
-import re
 import shutil
 import tempfile
 import threading
@@ -15,8 +14,8 @@ from typing import Callable, List, Optional, Tuple
 from pydantic import ValidationError
 
 from src.core import booking_ai, booking_engine, csv_exporter, xml_exporter
-from src.core.config import ConfigManager
-from src.core.llm_provider import build_ollama_provider_from_config
+from src.core.config import ConfigManager, SECRET_CONFIG_KEYS
+from src.core.llm_provider import build_llm_provider_from_config
 from src.core.text_utils import get_project_root, sanitize_filename
 from src.db.database import DatabaseService
 from src.db.validators import ClientDataValidator
@@ -105,6 +104,8 @@ class AppController:
 
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         self._active_cancel_event: Optional[threading.Event] = None
+        self._task_lock = threading.Lock()
+        self._task_running = False
 
     def _bootstrap_templates_from_project(self) -> None:
         proj_templates = os.path.join(self.project_root, "Systemdaten", "Templates")
@@ -445,14 +446,18 @@ class AppController:
 
                         # config.json (falls vorhanden, garantiert ohne Klartext-Keys)
                         cfg_file = os.path.join(self.base_dir, "config.json")
+                        if not os.path.exists(cfg_file) and self.config_manager is not None:
+                            candidate = self.config_manager.config_path
+                            if candidate and os.path.exists(candidate):
+                                cfg_file = candidate
                         if os.path.exists(cfg_file):
                             import json
 
                             with open(cfg_file, "r", encoding="utf-8") as cf:
                                 cfg_data = json.load(cf)
                             if isinstance(cfg_data, dict):
-                                cfg_data.pop("gemini_api_key", None)
-                                cfg_data.pop("api_key", None)
+                                for secret_key in SECRET_CONFIG_KEYS:
+                                    cfg_data.pop(secret_key, None)
                                 zf.writestr("config.json", json.dumps(cfg_data, indent=4, ensure_ascii=False))
 
                     self.db.log_audit(action="backup_created", details=f"Backup erstellt: {os.path.basename(backup_path)}")
@@ -531,6 +536,9 @@ class AppController:
                 finally:
                     self.db.reinit()
 
+                if self.config_manager is not None:
+                    self.config_manager.config = self.config_manager.load()
+
                 self.db.log_audit(action="backup_restored", details=f"Wiederhergestellt aus: {os.path.basename(zip_path)}")
                 logger.info("\nBackup erfolgreich wiederhergestellt aus:\n%s", zip_path)
                 return True, zip_path
@@ -590,10 +598,18 @@ class AppController:
             logger.error("Fehler: Unbekanntes Tool '%s'.", active_tool)
             return
 
-        cancel_event = threading.Event()
-        self._active_cancel_event = cancel_event
+        with self._task_lock:
+            if self._task_running:
+                logger.warning(
+                    "Es läuft bereits eine Verarbeitung – bitte erst abschließen oder abbrechen."
+                )
+                return
+            self._task_running = True
+            cancel_event = threading.Event()
+            self._active_cancel_event = cancel_event
+
         cfg = dict(self.config_manager.config) if self.config_manager else {}
-        provider = build_ollama_provider_from_config(cfg) if active_tool == "buchung_erstellen" else None
+        provider = build_llm_provider_from_config(cfg) if active_tool == "buchung_erstellen" else None
 
         def _worker():
             _invoke_callback(on_start)
@@ -639,6 +655,11 @@ class AppController:
             except Exception as e:
                 logger.error("\nEin unerwarteter Fehler ist aufgetreten: %s", e)
                 return False, generated, str(e)
+            finally:
+                with self._task_lock:
+                    self._task_running = False
+                    if self._active_cancel_event is cancel_event:
+                        self._active_cancel_event = None
 
         future = self.executor.submit(_worker)
 

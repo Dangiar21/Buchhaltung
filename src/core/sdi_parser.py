@@ -5,7 +5,7 @@ import tempfile
 import traceback
 import zipfile
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import defusedxml.ElementTree as ET
 
@@ -44,14 +44,17 @@ def collect_invoice_files(paths: List[str]) -> Tuple[List[str], List[str]]:
                             member_path = os.path.abspath(os.path.join(target_abs, info.filename))
                             if os.path.commonpath([target_abs, member_path]) != target_abs:
                                 raise ValueError(f"Unsicherer Pfad im ZIP-Archiv: {info.filename}")
-                            total_bytes += info.file_size
-                            if total_bytes > MAX_ZIP_EXTRACT_BYTES:
+                            remaining = MAX_ZIP_EXTRACT_BYTES - total_bytes
+                            os.makedirs(os.path.dirname(member_path), exist_ok=True)
+                            with zf.open(info, "r") as src:
+                                data = src.read(remaining + 1)
+                            if len(data) > remaining:
                                 raise ValueError(
                                     f"ZIP-Archiv überschreitet das Sicherheitslimit ({MAX_ZIP_EXTRACT_BYTES // (1024 * 1024)} MB)."
                                 )
-                            os.makedirs(os.path.dirname(member_path), exist_ok=True)
-                            with zf.open(info, "r") as src, open(member_path, "wb") as dst:
-                                dst.write(src.read())
+                            total_bytes += len(data)
+                            with open(member_path, "wb") as dst:
+                                dst.write(data)
                             collected.append(member_path)
                     logger.info("ZIP-Archiv '%s' sicher geprüft und extrahiert.", os.path.basename(pfad))
                 except Exception as e:

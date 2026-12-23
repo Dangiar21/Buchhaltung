@@ -33,18 +33,56 @@ class TestUiNewDialogs(unittest.TestCase):
     def test_rules_vehicles_frame_tabs_and_crud(self):
         frame = RulesVehiclesFrame(None, self.controller, self.cfg, lambda: "DemoGmbH")
         self.assertEqual(frame.tab_widget.count(), 3)
+        self.assertFalse(hasattr(frame, "test_lief_edit"))
+        self.assertIn("N6.9", [frame.rule_natura_combo.itemText(i) for i in range(frame.rule_natura_combo.count())])
 
-        # Add rule via form
+        # Add rule via form (mit Richtung & Fahrzeugtyp)
         frame.rule_lief_edit.setText("Alperia")
+        frame.rule_richtung_combo.setCurrentText("ER")
+        frame.rule_fahrzeug_combo.setCurrentText("LKW")
+        frame.rule_konto_edit.setText("104 / 810001")
+        frame.add_rule_from_form()
+        self.assertEqual(frame.rules_table.rowCount(), 1)
+        self.assertEqual(frame.rules_table.item(0, 3).text(), "ER")
+        self.assertEqual(frame.rules_table.item(0, 4).text(), "LKW")
+
+        # Duplicate rule is ignored
+        frame.rule_lief_edit.setText("Alperia")
+        frame.rule_richtung_combo.setCurrentText("ER")
+        frame.rule_fahrzeug_combo.setCurrentText("LKW")
         frame.rule_konto_edit.setText("104 / 810001")
         frame.add_rule_from_form()
         self.assertEqual(frame.rules_table.rowCount(), 1)
 
-        # Live rule tester
-        frame.test_lief_edit.setText("Alperia AG")
-        frame.test_desc_edit.setText("Strom")
-        frame.run_live_rule_test()
-        self.assertIn("104 / 810001", frame.lbl_test_result.text())
+        # Search & direction filter
+        frame.rule_search_edit.setText("nichtvorhanden")
+        self.assertEqual(frame.rules_table.rowCount(), 0)
+        frame.rule_search_edit.setText("Alperia")
+        self.assertEqual(frame.rules_table.rowCount(), 1)
+        frame.rule_filter_richtung.setCurrentIndex(frame.rule_filter_richtung.findData("AR"))
+        self.assertEqual(frame.rules_table.rowCount(), 0)
+        frame.rule_filter_richtung.setCurrentIndex(0)
+        frame.rule_search_edit.clear()
+
+        # Update rule & starter rules & cache defaults
+        rid = self.controller.db.list_rules(None)[0]["id"]
+        self.assertTrue(
+            self.controller.db.update_rule(rid, "104 / 810002", lieferant="alperia*", suchbegriff="gas", richtung="ER")
+        )
+        added, _ = self.controller.db.seed_starter_rules(None)
+        self.assertGreater(added, 5)
+        frame.refresh_rules()
+        self.assertGreater(frame.rules_table.rowCount(), 5)
+
+        from src.ui.cache_editor import CacheEditorFrame
+
+        defaults = CacheEditorFrame.build_rule_defaults_from_cache(
+            "Eigener Mandant", "Exportware", "AR | NATURA:N3.1 | LKW", "200 / 401003"
+        )
+        self.assertEqual(defaults["richtung"], "AR")
+        self.assertEqual(defaults["lieferant"], "")
+        self.assertEqual(defaults["natura_code"], "N3.1")
+        self.assertEqual(defaults["fahrzeugtyp"], "LKW")
 
         # Add vehicle & unknown filter
         frame.vehicle_kz_edit.setText("AB123CD")
@@ -55,6 +93,11 @@ class TestUiNewDialogs(unittest.TestCase):
 
         # B.Point IVA table seeded
         self.assertGreaterEqual(frame.bpoint_table.rowCount(), 10)
+
+        # CacheEditorFrame exposes single-row highlight & German autosave hint
+        cache_frame = CacheEditorFrame(None, lambda: "DemoGmbH", controller=self.controller)
+        self.assertEqual(cache_frame.table_view.selectionMode(), cache_frame.table_view.SelectionMode.SingleSelection)
+        cache_frame.close()
         frame.close()
 
     def test_invoice_preview_dialog_loads_xml(self):
@@ -81,6 +124,7 @@ class TestUiNewDialogs(unittest.TestCase):
         dlg = InvoicePreviewDialog(None, initial_path=xml_path)
         self.assertGreater(dlg.pos_table.rowCount(), 0)
         self.assertIn("OK", dlg.lbl_check_badge.text())
+        self.assertIn(",", dlg.lbl_summary.text())
         dlg.close()
 
     def test_audit_log_dialog_filters(self):

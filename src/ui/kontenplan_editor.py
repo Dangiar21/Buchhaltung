@@ -1,6 +1,6 @@
 import os
 import re
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Optional
 
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget, QLabel,
@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QTextEdit, QMessageBox, QAbstractItemView, QFormLayout
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont, QColor, QKeySequence
+from PyQt6.QtGui import QFont, QKeySequence
 from src.ui.theme import ui_font
 
 
@@ -61,25 +61,34 @@ def parse_kontenplan(raw_text: str) -> List[Dict[str, str]]:
     """
     Parst eine Kontenplan-Textdatei robust in eine Liste von Einträgen:
     [{'konto': '100 / 801001', 'name': 'Materialeinkauf', 'beschreibung': '...'}, ...]
-    Unterstützt sowohl das Standard-Gedankenstrich-Format als auch Zeilen direkt aus Excel (Tab-getrennt).
+    Unterstützt Standard-Gedankenstrich-, Punkt-, Mehrfach-Slash-, Leerzeichen- und Excel-TSV/CSV-Formate.
     """
     entries = []
     lines = [l.strip() for l in raw_text.splitlines()]
     current_entry = None
-    
-    # Erkennt Kontonummer und Bezeichnung in gängigen Formaten:
+
+    # Erkennt Kontonummer und Bezeichnung mit Trennzeichen (:, –, —, -):
     # 100 / 801001 – Name
     # 104 / 819020_RR - Name
+    # 100.801001 – Name
+    # 100/801001/01: Name
     # - Konto 0100: Name
     header_pattern = re.compile(
-        r'^(?:-\s*)?(?:Konto\s+)?(\d+(?:\s*/\s*[\w]+)?)\s*[:–-]\s*(.+)$',
-        re.IGNORECASE
+        r'^(?:-\s*)?(?:Konto\s+)?(\d[\w./\-]*(?:\s*/\s*[\w./\-]+)*)\s*[:–—-]\s*(.+)$',
+        re.IGNORECASE,
     )
-    
+    # Sekundäres Muster ohne Trennzeichen (z. B. "6000 Löhne", "100.801001 Strom", "100/801001 Ware")
+    space_pattern = re.compile(
+        r'^(?:-\s*)?(?:Konto\s+)?(\d+(?:\s*/\s*[\w.\-]+|\.\d+(?:\.\d+)*)|\d{4,})\s+([A-Za-zÄÖÜäöüß].+)$',
+        re.IGNORECASE,
+    )
+    iso_date_pattern = re.compile(r'^\d{4}-\d{2}-\d{2}\b')
+    unit_start_pattern = re.compile(r'^(?:EUR|USD|CHF|KG|STK|PZ|LT|ML|CM|MM|PROZENT)\b', re.IGNORECASE)
+
     for line in lines:
         if not line:
             continue
-            
+
         # 1. Prüfen ob Zeile aus Excel stammt (Tab- oder Semikolongetrennt)
         tsv_entry = try_parse_tsv_csv_line(line)
         if tsv_entry:
@@ -88,30 +97,46 @@ def parse_kontenplan(raw_text: str) -> List[Dict[str, str]]:
                 current_entry = None
             entries.append(tsv_entry)
             continue
-            
-        # 2. Standard Header-Muster (z.B. "100 / 801001 – Materialeinkauf")
+
+        # 2. Beispiel-/Kommentarzeilen in Klammern gehören zur Beschreibung, nie zum Header
+        if line.startswith('(') or iso_date_pattern.match(line):
+            if current_entry:
+                current_entry['beschreibung'] = (
+                    current_entry['beschreibung'] + '\n' + line if current_entry['beschreibung'] else line
+                )
+            continue
+
+        # 3. Standard Header-Muster mit Trennzeichen (:, –, —, -)
         m = header_pattern.match(line)
         if m:
+            code = m.group(1).strip()
+            name = m.group(2).strip()
             if current_entry:
                 entries.append(current_entry)
-            current_entry = {
-                'konto': m.group(1).strip(),
-                'name': m.group(2).strip(),
-                'beschreibung': ''
-            }
-        else:
-            if current_entry:
-                if current_entry['beschreibung']:
-                    current_entry['beschreibung'] += '\n' + line
-                else:
-                    current_entry['beschreibung'] = line
+            current_entry = {'konto': code, 'name': name, 'beschreibung': ''}
+            continue
+
+        # 4. Sekundäres Muster (Leerzeichen-getrennt, z. B. "6000 Löhne" oder "100.801001 Strom")
+        m_sp = space_pattern.match(line)
+        if m_sp:
+            code = m_sp.group(1).strip()
+            name = m_sp.group(2).strip()
+            is_year = code.isdigit() and len(code) == 4 and 1900 <= int(code) <= 2099
+            if not is_year and not unit_start_pattern.match(name):
+                if current_entry:
+                    entries.append(current_entry)
+                current_entry = {'konto': code, 'name': name, 'beschreibung': ''}
+                continue
+
+        if current_entry:
+            if current_entry['beschreibung']:
+                current_entry['beschreibung'] += '\n' + line
             else:
-                # Falls eine Zeile vor dem ersten Header existiert, als unformatiert merken
-                pass
-                
+                current_entry['beschreibung'] = line
+
     if current_entry:
         entries.append(current_entry)
-        
+
     return entries
 
 
@@ -352,7 +377,10 @@ class KontenplanEditorDialog(QDialog):
         raw_layout.addWidget(lbl_raw_info)
         
         self.raw_text_edit = QTextEdit()
-        self.raw_text_edit.setFont(QFont("Consolas, Courier New, Monospace", 10))
+        mono_font = QFont()
+        mono_font.setFamilies(["Consolas", "Courier New"])
+        mono_font.setPointSize(10)
+        self.raw_text_edit.setFont(mono_font)
         self.raw_text_edit.textChanged.connect(self.on_raw_text_changed)
         raw_layout.addWidget(self.raw_text_edit)
         
@@ -373,7 +401,8 @@ class KontenplanEditorDialog(QDialog):
         btn_cancel.setFixedWidth(120)
         footer.addWidget(btn_cancel)
         
-        btn_save = QPushButton("💾 Speichern")
+        btn_save = QPushButton("Speichern")
+        btn_save.setObjectName("PrimaryBtn")
         btn_save.setDefault(True)
         btn_save.clicked.connect(self.save_and_close)
         btn_save.setFixedWidth(130)
@@ -414,6 +443,7 @@ class KontenplanEditorDialog(QDialog):
         for row, item in enumerate(self.entries):
             k_item = QTableWidgetItem(item.get('konto', ''))
             k_item.setFont(ui_font(bold=True))
+            k_item.setData(Qt.ItemDataRole.UserRole, row)
             k_item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
             
             n_item = QTableWidgetItem(item.get('name', ''))
@@ -470,19 +500,14 @@ class KontenplanEditorDialog(QDialog):
 
     def edit_selected(self):
         row = self.table.currentRow()
-        if row < 0 or row >= len(self.entries):
+        if row < 0 or row >= self.table.rowCount():
             return
-            
-        # Finde den korrekten Index in self.entries, auch wenn gefiltert
-        k_val = self.table.item(row, 0).text().strip()
-        idx = -1
-        for i, e in enumerate(self.entries):
-            if e['konto'].strip() == k_val:
-                idx = i
-                break
-        if idx == -1:
+
+        k_item = self.table.item(row, 0)
+        idx = k_item.data(Qt.ItemDataRole.UserRole) if k_item is not None else None
+        if not isinstance(idx, int) or idx < 0 or idx >= len(self.entries):
             idx = row
-            
+
         current_data = self.entries[idx]
         existing = {e['konto'].strip().upper() for i, e in enumerate(self.entries) if i != idx}
         
@@ -502,12 +527,14 @@ class KontenplanEditorDialog(QDialog):
 
     def delete_selected(self):
         row = self.table.currentRow()
-        if row < 0 or row >= len(self.entries):
+        if row < 0 or row >= self.table.rowCount():
             return
-            
-        k_val = self.table.item(row, 0).text().strip()
-        n_val = self.table.item(row, 1).text().strip()
-        
+
+        k_item = self.table.item(row, 0)
+        k_val = k_item.text().strip() if k_item is not None else ""
+        n_item = self.table.item(row, 1)
+        n_val = n_item.text().strip() if n_item is not None else ""
+
         reply = QMessageBox.question(
             self,
             "Konto löschen",
@@ -516,16 +543,11 @@ class KontenplanEditorDialog(QDialog):
             QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            idx = -1
-            for i, e in enumerate(self.entries):
-                if e['konto'].strip() == k_val:
-                    idx = i
-                    break
-            if idx != -1:
-                self.entries.pop(idx)
-            else:
-                self.entries.pop(row)
-                
+            idx = k_item.data(Qt.ItemDataRole.UserRole) if k_item is not None else None
+            if not isinstance(idx, int) or idx < 0 or idx >= len(self.entries):
+                idx = row
+            self.entries.pop(idx)
+
             self.set_dirty(True)
             self.populate_table()
 
@@ -686,6 +708,7 @@ class KontenplanEditorDialog(QDialog):
                 break
             curr = curr.parent()
             
+        created_local_ctrl = False
         if not ctrl:
             try:
                 from src.core.controller import AppController
@@ -693,15 +716,20 @@ class KontenplanEditorDialog(QDialog):
                     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Kunden"
                 )
                 ctrl = AppController(base_kunden_dir)
+                created_local_ctrl = True
             except Exception:
                 pass
 
-        dlg = KontenplanLearnerDialog(
-            parent=self,
-            controller=ctrl,
-            initial_client=self.client_name,
-            initial_typ=self.typ,
-            initial_file_path=self.file_path
-        )
-        dlg.kontenplan_updated.connect(self.load_file)
-        dlg.exec()
+        try:
+            dlg = KontenplanLearnerDialog(
+                parent=self,
+                controller=ctrl,
+                initial_client=self.client_name,
+                initial_typ=self.typ,
+                initial_file_path=self.file_path
+            )
+            dlg.kontenplan_updated.connect(self.load_file)
+            dlg.exec()
+        finally:
+            if created_local_ctrl and ctrl is not None:
+                ctrl.shutdown()

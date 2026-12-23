@@ -1,14 +1,14 @@
 import os
 import re
 import json
-import asyncio
 import datetime
 import shutil
 from typing import Dict, List, Any, Optional, Tuple
 import pandas as pd
 
-from src.core.llm_provider import LLMProvider, LLMProviderError
-from src.core.text_utils import get_project_root
+from src.core.llm_provider import LLMProvider, LLMProviderError, call_chat_json
+from src.core.privacy import build_pii_blocklist, redact_pii_text
+from src.core.text_utils import clean_description_for_dedup
 
 BEGRIFFE_JSON_SCHEMA: dict = {
     "type": "object",
@@ -20,11 +20,6 @@ BEGRIFFE_JSON_SCHEMA: dict = {
     },
     "required": ["begriffe"],
 }
-
-
-def get_base_dir() -> str:
-    """Gibt das Root-Verzeichnis der Anwendung zurück."""
-    return get_project_root()
 
 
 def clean_str(val: Any) -> str:
@@ -426,8 +421,14 @@ async def synthesize_terms_for_chunk(
     konto_name: str,
     chunk: List[Dict[str, str]],
     model: Optional[str] = None,
+    *,
+    blocklist: Optional[List[str]] = None,
+    send_supplier: bool = False,
 ) -> List[str]:
-    """Stufe 1: Generalisiert bis zu 25 Rechnungsbeschreibungen eines Kontos in Überbegriffe (lokal via Ollama)."""
+    """Stufe 1: Generalisiert bis zu 25 Rechnungsbeschreibungen eines Kontos in Überbegriffe."""
+    is_cloud = bool(getattr(provider, "is_cloud", False))
+    allow_supplier = (not is_cloud) or bool(send_supplier)
+
     sys_instruction = (
         "Du bist ein Experte für Buchhaltung und FIBU-Kontenpläne im italienischen SDI-Standard (Südtirol, zweisprachig DE & IT).\n"
         "Deine Aufgabe ist es, Rechnungs-Artikelbeschreibungen zu analysieren und prägnante, allgemeine Überbegriffe bzw. "
@@ -439,13 +440,30 @@ async def synthesize_terms_for_chunk(
         "4. Antworte AUSSCHLIESSLICH mit dem geforderten JSON-Objekt {\"begriffe\": [\"Begriff 1\", \"Begriff 2\"]}."
     )
 
-    items_text = "\n".join(
-        [
-            f"- {item['beschreibung']}" + (f" (Lieferant: {item['lieferant']})" if item.get("lieferant") else "")
-            for item in chunk
-        ]
-    )
+    lines: List[str] = []
+    for item in chunk:
+        raw_desc = str(item.get("beschreibung", "") or "")
+        item_supplier = str(item.get("lieferant", "") or "").strip()
+        if is_cloud:
+            extra = list(blocklist or ())
+            if not allow_supplier and item_supplier:
+                extra.append(item_supplier)
+            active_bl = build_pii_blocklist(extra_terms=extra)
+            desc_out = redact_pii_text(clean_description_for_dedup(raw_desc), active_bl)
+        else:
+            desc_out = redact_pii_text(raw_desc, blocklist) if blocklist else raw_desc
+        if not desc_out.strip():
+            continue
+        if allow_supplier and item_supplier:
+            sup_out = redact_pii_text(item_supplier, blocklist) if blocklist else item_supplier
+            lines.append(f"- {desc_out}" + (f" (Lieferant: {sup_out})" if sup_out else ""))
+        else:
+            lines.append(f"- {desc_out}")
 
+    if not lines:
+        return []
+
+    items_text = "\n".join(lines)
     prompt = (
         f"KONTO: {konto_name}\n\n"
         f"RECHNUNGSPOSITIONEN:\n{items_text}\n\n"
@@ -453,7 +471,8 @@ async def synthesize_terms_for_chunk(
     )
 
     try:
-        res = await provider.chat_json(
+        res = await call_chat_json(
+            provider,
             system_prompt=sys_instruction,
             user_prompt=prompt,
             json_schema=BEGRIFFE_JSON_SCHEMA,
@@ -504,7 +523,8 @@ async def clean_and_deduplicate_konto_terms(
     )
 
     try:
-        res = await provider.chat_json(
+        res = await call_chat_json(
+            provider,
             system_prompt=sys_instruction,
             user_prompt=prompt,
             json_schema=BEGRIFFE_JSON_SCHEMA,

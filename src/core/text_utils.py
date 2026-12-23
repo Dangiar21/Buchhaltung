@@ -234,9 +234,7 @@ def is_generic_auxiliary(desc: str) -> bool:
         return False
     desc_clean = desc.upper().strip()
 
-    sig_words = extract_signal_words(desc_clean)
-    commodity_signals = sig_words - {"TRANSPORT", "SPEDIZIONE", "FRACHT", "PORTO"}
-    if commodity_signals:
+    if extract_signal_words(desc_clean):
         return False
 
     words = set(re.findall(r"[A-ZÄÖÜa-zäöü0-9]+", desc_clean))

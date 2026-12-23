@@ -94,6 +94,8 @@ class KontenRegel(Base):
     lieferant = Column(String(255), nullable=False, default="")
     suchbegriff = Column(String(255), nullable=False, default="")
     natura_code = Column(String(20), nullable=False, default="")
+    richtung = Column(String(10), nullable=False, default="BEIDE")
+    fahrzeugtyp = Column(String(64), nullable=False, default="")
     konto_code = Column(String(120), nullable=False)
     prioritaet = Column(Integer, nullable=False, default=50)
     created_at = Column(DateTime, nullable=False, default=_utcnow)

@@ -1,8 +1,7 @@
-import json
 from typing import Callable, List, Optional
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRect, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -36,22 +35,17 @@ class CenterCheckBoxDelegate(QStyledItemDelegate):
         is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
         is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
 
-        qapp = QApplication.instance()
-        is_dark = bool(qapp and qapp.palette().window().color().lightness() < 128)
-
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if is_selected:
-            painter.fillRect(option.rect, QColor("#1e3a5f" if is_dark else "#e4f0fa"))
+            painter.fillRect(option.rect, QColor("#e4f0fa"))
         else:
             row = index.row()
-            bg = (QColor("#1f1f23") if row % 2 == 1 else QColor("#18181b")) if is_dark else (
-                QColor("#f8fafc") if row % 2 == 1 else QColor("#ffffff")
-            )
+            bg = QColor("#f8fafc") if row % 2 == 1 else QColor("#ffffff")
             painter.fillRect(option.rect, bg)
 
-        painter.setPen(QPen(QColor("#27272a" if is_dark else "#f1f5f9"), 1))
+        painter.setPen(QPen(QColor("#e2e8f0"), 1))
         painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
 
         box_size = 18
@@ -68,9 +62,8 @@ class CenterCheckBoxDelegate(QStyledItemDelegate):
             painter.drawLine(QPointF(x + 4.5, y + 9.5), QPointF(x + 7.5, y + 13.0))
             painter.drawLine(QPointF(x + 7.5, y + 13.0), QPointF(x + 13.5, y + 5.5))
         else:
-            box_bg = QColor("#27272a" if is_dark else "#ffffff")
-            border_col = QColor("#38bdf8" if is_dark else "#3a7ebf") if is_hover else QColor("#52525b" if is_dark else "#cbd5e1")
-            painter.setBrush(box_bg)
+            border_col = QColor("#3a7ebf") if is_hover else QColor("#cbd5e1")
+            painter.setBrush(QColor("#ffffff"))
             painter.setPen(QPen(border_col, 1.8))
             painter.drawRoundedRect(box_rect, 4, 4)
 
@@ -186,9 +179,6 @@ class CacheEntryDetailDialog(QDialog):
         self.setWindowTitle("Details zum Cache-Eintrag")
         self.resize(600, 440)
 
-        qapp = QApplication.instance()
-        is_dark = bool(qapp and qapp.palette().window().color().lightness() < 128)
-
         layout = QVBoxLayout(self)
         layout.setSpacing(14)
         layout.setContentsMargins(22, 22, 22, 22)
@@ -198,9 +188,9 @@ class CacheEntryDetailDialog(QDialog):
         layout.addWidget(lbl_sup)
 
         status_badge = (
-            "<span style='color: #10b981; font-weight: bold;'>🟢 Bestätigt</span>"
+            "<span style='color: #10b981; font-weight: bold;'>● Bestätigt</span>"
             if item[1]
-            else "<span style='color: #ef4444; font-weight: bold;'>🔴 Unbestätigt (Vorschlag)</span>"
+            else "<span style='color: #ef4444; font-weight: bold;'>● Unbestätigt (Vorschlag)</span>"
         )
         konto_bar = QHBoxLayout()
         self.meta_label = QLabel(
@@ -210,8 +200,9 @@ class CacheEntryDetailDialog(QDialog):
         konto_bar.addWidget(self.meta_label)
         konto_bar.addStretch()
 
-        btn_change = QPushButton("✏️ Ändern...")
-        btn_change.setFixedHeight(28)
+        btn_change = QPushButton(" Ändern...")
+        btn_change.setIcon(qta.icon("fa5s.pen", color="#475569"))
+        btn_change.setFixedHeight(30)
         btn_change.clicked.connect(self.change_konto)
         konto_bar.addWidget(btn_change)
         layout.addLayout(konto_bar)
@@ -228,18 +219,15 @@ class CacheEntryDetailDialog(QDialog):
         self.text_edit = QPlainTextEdit()
         self.text_edit.setReadOnly(True)
         self.text_edit.setPlainText(str(item[3]))
-        bg_col = "#27272a" if is_dark else "#ffffff"
-        text_col = "#f4f4f5" if is_dark else "#1e293b"
-        border_col = "#3f3f46" if is_dark else "#cbd5e1"
         self.text_edit.setStyleSheet(
-            f"QPlainTextEdit {{ background-color: {bg_col}; color: {text_col}; "
-            f"border: 1px solid {border_col}; border-radius: 8px; padding: 10px; font-size: 13px; }}"
+            "QPlainTextEdit { background-color: #ffffff; color: #1e293b; "
+            "border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-size: 13px; }"
         )
         layout.addWidget(self.text_edit, stretch=1)
 
         btn_layout = QHBoxLayout()
         btn_copy = QPushButton(" In Zwischenablage kopieren")
-        btn_copy.setIcon(qta.icon("fa5s.copy", color="#38bdf8" if is_dark else "#3a7ebf"))
+        btn_copy.setIcon(qta.icon("fa5s.copy", color="#3a7ebf"))
         btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text_edit.toPlainText()))
         btn_layout.addWidget(btn_copy)
         btn_layout.addStretch()
@@ -285,17 +273,20 @@ class CacheEditorFrame(QWidget):
         self.main_layout.setSpacing(15)
 
         header = QHBoxLayout()
-        self.title_label = QLabel("🧠 KI-Training (Gedächtnis-Editor)")
-        font = QFont()
-        font.setPointSize(22)
-        font.setBold(True)
-        self.title_label.setFont(font)
+        self.title_label = QLabel("KI-Training (Gedächtnis-Editor)")
+        self.title_label.setFont(ui_font(20, bold=True))
         header.addWidget(self.title_label)
         header.addStretch()
         self.status_label = QLabel("")
         self.status_label.setFont(ui_font(bold=True))
         header.addWidget(self.status_label)
         self.main_layout.addLayout(header)
+
+        lbl_autosave_hint = QLabel(
+            "Hinweis: Änderungen per Doppelklick, 'Bestätigen' oder 'Löschen' werden direkt in SQLite gespeichert."
+        )
+        lbl_autosave_hint.setStyleSheet("color: #64748b; font-size: 9pt;")
+        self.main_layout.addWidget(lbl_autosave_hint)
 
         self.controls_card = QFrame()
         self.controls_card.setObjectName("ControlsCard")
@@ -344,6 +335,14 @@ class CacheEditorFrame(QWidget):
         self.batch_confirm_btn.clicked.connect(self.batch_confirm)
         batch_layout.addWidget(self.batch_confirm_btn)
 
+        self.to_rule_btn = QPushButton(" Als Regel")
+        self.to_rule_btn.setObjectName("BtnToRule")
+        self.to_rule_btn.setIcon(qta.icon("fa5s.sliders-h", color="#475569"))
+        self.to_rule_btn.setToolTip("Erstellt aus dem ausgewählten Cache-Eintrag direkt eine Kunden- oder globale Regel.")
+        self.to_rule_btn.setFixedHeight(32)
+        self.to_rule_btn.clicked.connect(self.create_rule_from_selected)
+        batch_layout.addWidget(self.to_rule_btn)
+
         self.batch_delete_btn = QPushButton(" Löschen")
         self.batch_delete_btn.setObjectName("BtnDelete")
         self.batch_delete_btn.setIcon(qta.icon("fa5s.trash-alt", color="white"))
@@ -391,7 +390,7 @@ class CacheEditorFrame(QWidget):
         self.checkbox_delegate = CenterCheckBoxDelegate(self.table_view)
         self.table_view.setItemDelegateForColumn(5, self.checkbox_delegate)
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table_view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table_view.setAlternatingRowColors(True)
         self.table_view.horizontalHeader().setStretchLastSection(False)
         self.table_view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -406,37 +405,24 @@ class CacheEditorFrame(QWidget):
     def _get_base_dir(self) -> Optional[str]:
         return self.controller.base_dir if self.controller is not None else None
 
-    def update_card_style(self):
-        qapp = QApplication.instance()
-        is_dark = bool(qapp and qapp.palette().window().color().lightness() < 128)
-        card_bg = "#1f1f23" if is_dark else "#f8fafc"
-        card_border = "#27272a" if is_dark else "#e2e8f0"
-        input_bg = "#27272a" if is_dark else "white"
-        input_border = "#3f3f46" if is_dark else "#cbd5e1"
-        input_color = "#f4f4f5" if is_dark else "#1e293b"
-        neutral_bg = "#27272a" if is_dark else "white"
-        neutral_border = "#3f3f46" if is_dark else "#cbd5e1"
-        neutral_color = "#e4e4e7" if is_dark else "#475569"
-        neutral_hover = "#3f3f46" if is_dark else "#f1f5f9"
+    def _notify_main_window_cache_changed(self) -> None:
+        main_win = self.window()
+        if hasattr(main_win, "render_client_list"):
+            main_win.render_client_list()
+        if hasattr(main_win, "_update_active_client_banner"):
+            main_win._update_active_client_banner()
 
+    def update_card_style(self):
         self.controls_card.setStyleSheet(
-            f"""
-            #ControlsCard {{ background-color: {card_bg}; border-radius: 12px; border: 1px solid {card_border}; }}
-            QComboBox, QLineEdit {{
-                padding: 6px 10px; border: 1px solid {input_border}; border-radius: 6px;
-                background-color: {input_bg}; color: {input_color};
-            }}
-            QPushButton {{ padding: 6px 15px; border-radius: 6px; font-weight: bold; border: none; }}
-            QPushButton#BtnRefresh, QPushButton#BtnSelectAll, QPushButton#BtnExpand, QPushButton#BtnAutofit {{
-                background-color: {neutral_bg}; border: 1px solid {neutral_border}; color: {neutral_color};
-            }}
-            QPushButton#BtnRefresh:hover, QPushButton#BtnSelectAll:hover, QPushButton#BtnExpand:hover, QPushButton#BtnAutofit:hover {{
-                background-color: {neutral_hover};
-            }}
-            QPushButton#BtnConfirm {{ background-color: #2e9e63; color: white; }}
-            QPushButton#BtnDelete {{ background-color: #cc0000; color: white; }}
-            QPushButton#BtnSave {{ background-color: #e58e26; color: white; }}
-            QPushButton#BtnAdd {{ background-color: #3a7ebf; color: white; }}
+            """
+            QPushButton#BtnConfirm { background-color: #2e9e63; color: white; border: none; font-weight: bold; }
+            QPushButton#BtnConfirm:hover { background-color: #258552; }
+            QPushButton#BtnDelete { background-color: #dc2626; color: white; border: none; font-weight: bold; }
+            QPushButton#BtnDelete:hover { background-color: #b91c1c; }
+            QPushButton#BtnSave { background-color: #d97706; color: white; border: none; font-weight: bold; }
+            QPushButton#BtnSave:hover { background-color: #b45309; }
+            QPushButton#BtnAdd { background-color: #3a7ebf; color: white; border: none; font-weight: bold; }
+            QPushButton#BtnAdd:hover { background-color: #2f6ca8; }
             """
         )
 
@@ -575,6 +561,7 @@ class CacheEditorFrame(QWidget):
                 db.update_cache_entry(item[0], konto_code=item[8], source="manuell")
                 db.log_audit("cache_updated", f"ID {item[0]} -> Konto '{item[8]}'", client_name=client)
                 self.load_data()
+                self._notify_main_window_cache_changed()
                 self.show_status(f"Konto gespeichert: {item[8]}", "#2e9e63")
         elif col == 3:
             picker = KontoPickerDialog(self, client_name=client, current_konto=str(item[5]), base_dir=self._get_base_dir())
@@ -584,7 +571,93 @@ class CacheEditorFrame(QWidget):
                 db.update_cache_entry(item[0], konto_code=new_code, source="manuell")
                 db.log_audit("cache_updated", f"ID {item[0]} -> Konto '{new_code}'", client_name=client)
                 self.load_data()
+                self._notify_main_window_cache_changed()
                 self.show_status(f"Konto gespeichert: {new_code}", "#2e9e63")
+
+    @staticmethod
+    def build_rule_defaults_from_cache(supplier: str, description: str, context: str, konto_code: str) -> dict:
+        """Leitet Richtung (ER/AR), Natura-Code und Fahrzeugtyp sauber aus einem Cache-Kontext ab."""
+        parts = [p.strip().upper() for p in str(context or "").split("|") if p.strip()]
+        richtung = "AR" if "AR" in parts else "ER"
+        natura = ""
+        fahrzeugtyp = ""
+        known_vehicles = {"PKW", "LKW", "TRANSPORTER", "TRAKTOR", "MOTORRAD", "BAGGER"}
+        for p in parts:
+            if p == "AR":
+                continue
+            if p.startswith("NATURA:"):
+                natura = p.split(":", 1)[1].strip()
+            elif p in known_vehicles:
+                fahrzeugtyp = p
+        return {
+            # Bei AR steht der eigene Mandant im Supplier-Feld -> bewusst leer lassen!
+            "lieferant": "" if richtung == "AR" else str(supplier or "").strip(),
+            "suchbegriff": str(description or "").strip(),
+            "natura_code": natura,
+            "richtung": richtung,
+            "fahrzeugtyp": fahrzeugtyp,
+            "konto_code": strip_konto_display_name(konto_code),
+        }
+
+    def create_rule_from_selected(self):
+        db = self._get_db()
+        client = self.get_client()
+        if db is None or not client:
+            self.show_status("Kein Kunde ausgewählt!", "orange")
+            return
+        ids = self._get_selected_ids()
+        target_row = None
+        if len(ids) == 1:
+            target_row = next((r for r in self.table_model._data if r[0] == ids[0]), None)
+        elif not ids:
+            cur_idx = self.table_view.currentIndex()
+            if cur_idx.isValid() and 0 <= cur_idx.row() < len(self.table_model._data):
+                target_row = self.table_model._data[cur_idx.row()]
+        else:
+            self.show_status("Bitte genau einen Eintrag auswählen!", "orange")
+            return
+        if target_row is None:
+            self.show_status("Bitte zuerst einen Eintrag markieren!", "orange")
+            return
+
+        from src.ui.rules_vehicles_frame import RuleEditDialog
+
+        defaults = self.build_rule_defaults_from_cache(
+            supplier=target_row[2],
+            description=target_row[3],
+            context=target_row[4],
+            konto_code=target_row[8],
+        )
+        dlg = RuleEditDialog(
+            parent=self,
+            controller=self.controller,
+            client_name=client,
+            initial_data=defaults,
+            allow_scope_choice=True,
+            default_scope="client",
+            is_edit=False,
+        )
+        if dlg.exec():
+            data = dlg.get_data()
+            target_client = client if data["scope"] == "client" else None
+            db.add_rule(
+                konto_code=data["konto_code"],
+                lieferant=data["lieferant"],
+                suchbegriff=data["suchbegriff"],
+                natura_code=data["natura_code"],
+                richtung=data["richtung"],
+                fahrzeugtyp=data["fahrzeugtyp"],
+                client_name=target_client,
+            )
+            db.log_audit(
+                "rule_added",
+                f"Aus Cache-Editor übernommen ({data['richtung']}): {data['lieferant']} | {data['suchbegriff']} -> {data['konto_code']}",
+                client_name=target_client,
+            )
+            main_win = self.window()
+            if hasattr(main_win, "rules_vehicles_frame") and main_win.rules_vehicles_frame:
+                main_win.rules_vehicles_frame.refresh_rules()
+            self.show_status("Als Regel gespeichert!", "#2e9e63")
 
     def batch_confirm(self):
         ids = self._get_selected_ids()
@@ -598,6 +671,7 @@ class CacheEditorFrame(QWidget):
                 db.update_cache_entry(row[0], konto_code=row[8], confirmed=True)
         db.log_audit("cache_batch_confirmed", f"{len(ids)} Einträge bestätigt.", client_name=client)
         self.load_data()
+        self._notify_main_window_cache_changed()
         self.show_status(f"{len(ids)} Einträge bestätigt!", "#2e9e63")
 
     def batch_delete(self):
@@ -618,6 +692,7 @@ class CacheEditorFrame(QWidget):
         deleted = db.delete_cache_entries(ids)
         db.log_audit("cache_batch_deleted", f"{deleted} Einträge gelöscht.", client_name=client)
         self.load_data()
+        self._notify_main_window_cache_changed()
         self.show_status(f"{deleted} Einträge gelöscht!", "#2e9e63")
 
     def save_data(self):
@@ -630,6 +705,7 @@ class CacheEditorFrame(QWidget):
         self.is_dirty = False
         db.log_audit("cache_saved", f"{len(self.table_model._data)} Zeilen gespeichert.", client_name=client)
         self.load_data()
+        self._notify_main_window_cache_changed()
         self.show_status("Änderungen gespeichert!", "#2e9e63")
 
     def add_new_entry(self):
@@ -658,7 +734,8 @@ class CacheEditorFrame(QWidget):
         val_var = QLineEdit()
         val_var.setPlaceholderText("Konto auswählen oder eingeben...")
         konto_bar.addWidget(val_var, stretch=1)
-        btn_pick = QPushButton("🔍 Auswählen...")
+        btn_pick = QPushButton(" Auswählen...")
+        btn_pick.setIcon(qta.icon("fa5s.search", color="#475569"))
 
         def open_picker():
             picker = KontoPickerDialog(dialog, client_name=client, current_konto=val_var.text().strip(), base_dir=self._get_base_dir())
@@ -692,10 +769,11 @@ class CacheEditorFrame(QWidget):
             db.log_audit("cache_entry_added", f"{sup} | {desc} -> {code}", client_name=client)
             dialog.accept()
             self.load_data()
+            self._notify_main_window_cache_changed()
             self.show_status("Eintrag hinzugefügt!", "#2e9e63")
 
         btn_save = QPushButton("Speichern")
-        btn_save.setStyleSheet("background-color: #2b9e4a; color: white; font-weight: bold;")
+        btn_save.setObjectName("PrimaryBtn")
         btn_save.clicked.connect(save)
         layout.addRow("", btn_save)
         dialog.exec()

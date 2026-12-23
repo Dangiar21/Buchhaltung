@@ -1,5 +1,4 @@
 import os
-import re
 from typing import List, Dict, Tuple, Optional
 
 from PyQt6.QtWidgets import (
@@ -8,14 +7,12 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QMessageBox, QRadioButton, QButtonGroup
 )
 from PyQt6.QtCore import Qt
+import qtawesome as qta
+
+from src.core.text_utils import get_project_root
 from src.ui.theme import ui_font
 
 from src.ui.kontenplan_editor import parse_kontenplan, serialize_kontenplan, KontoDetailDialog, account_sort_key
-
-
-def get_base_dir() -> str:
-    # src/ui/konto_picker.py -> src/ui -> src -> root
-    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def load_client_kontenplan_entries(client_name: str, typ: str = "ER", base_dir: Optional[str] = None) -> Tuple[str, List[Dict[str, str]]]:
@@ -24,7 +21,7 @@ def load_client_kontenplan_entries(client_name: str, typ: str = "ER", base_dir: 
     Gibt (file_path, entries) zurück.
     """
     if not base_dir:
-        base_dir = get_base_dir()
+        base_dir = get_project_root()
         
     file_path = os.path.join(base_dir, "Kunden", client_name, "Nutzerdaten", f"{typ}_Kontenplan.txt")
     entries = []
@@ -47,7 +44,7 @@ def get_konto_display_map(client_name: str, base_dir: Optional[str] = None) -> D
         return {}
         
     if not base_dir:
-        base_dir = get_base_dir()
+        base_dir = get_project_root()
         
     display_map = {}
     
@@ -122,7 +119,7 @@ class KontoPickerDialog(QDialog):
         self.client_name = client_name
         self.current_konto = current_konto.strip()
         self.current_typ = typ
-        self.base_dir = base_dir or get_base_dir()
+        self.base_dir = base_dir or get_project_root()
         
         self.selected_konto_str = self.current_konto
         
@@ -145,8 +142,8 @@ class KontoPickerDialog(QDialog):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(10)
         
-        lbl_icon = QLabel("🔍")
-        lbl_icon.setStyleSheet("font-size: 15px;")
+        lbl_icon = QLabel()
+        lbl_icon.setPixmap(qta.icon("fa5s.search", color="#64748b").pixmap(15, 15))
         top_bar.addWidget(lbl_icon)
         
         self.search_edit = QLineEdit()
@@ -205,7 +202,8 @@ class KontoPickerDialog(QDialog):
         # Untere Leiste: Neuerstellung & Aktionsbuttons
         bottom_bar = QHBoxLayout()
         
-        btn_add = QPushButton("➕ Neues Konto im Kontenplan anlegen")
+        btn_add = QPushButton(" Neues Konto im Kontenplan anlegen")
+        btn_add.setIcon(qta.icon("fa5s.plus", color="#475569"))
         btn_add.setFixedHeight(34)
         btn_add.clicked.connect(self.add_new_konto_to_kontenplan)
         bottom_bar.addWidget(btn_add)
@@ -219,6 +217,7 @@ class KontoPickerDialog(QDialog):
         bottom_bar.addWidget(btn_cancel)
         
         btn_select = QPushButton("Auswählen")
+        btn_select.setObjectName("PrimaryBtn")
         btn_select.setDefault(True)
         btn_select.setFixedHeight(34)
         btn_select.setFixedWidth(120)

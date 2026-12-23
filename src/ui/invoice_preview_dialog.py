@@ -20,6 +20,11 @@ from PyQt6.QtWidgets import (
 from src.core.sdi_parser import parse_sdi_xml
 
 
+def _fmt_de(value: float, decimals: int = 2, signed: bool = False) -> str:
+    fmt = f"{{:+,.{decimals}f}}" if signed else f"{{:,.{decimals}f}}"
+    return fmt.format(float(value)).replace(",", "_").replace(".", ",").replace("_", ".")
+
+
 class InvoicePreviewDialog(QDialog):
     """Vorschau-Dialog für einzelne FatturaPA XML/P7M-Dateien inkl. Summen-Plausibilitätscheck."""
 
@@ -46,9 +51,15 @@ class InvoicePreviewDialog(QDialog):
         top_row.addWidget(self.btn_open)
         layout.addLayout(top_row)
 
+        self.drop_hint_frame = QFrame()
+        self.drop_hint_frame.setObjectName("DropZone")
+        self.drop_hint_frame.setProperty("dragActive", "false")
+        dh_layout = QHBoxLayout(self.drop_hint_frame)
+        dh_layout.setContentsMargins(14, 10, 14, 10)
         self.lbl_hint = QLabel("Datei hierher ziehen (Drag & Drop) oder oben über 'XML / P7M öffnen...' auswählen.")
         self.lbl_hint.setStyleSheet("color: #64748b;")
-        layout.addWidget(self.lbl_hint)
+        dh_layout.addWidget(self.lbl_hint)
+        layout.addWidget(self.drop_hint_frame)
 
         # Kopfdaten-Karte
         self.header_card = QFrame()
@@ -103,11 +114,22 @@ class InvoicePreviewDialog(QDialog):
         if initial_path and os.path.exists(initial_path):
             self.load_invoice(initial_path)
 
+    def _set_drag_active(self, active: bool):
+        self.drop_hint_frame.setProperty("dragActive", "true" if active else "false")
+        self.drop_hint_frame.style().unpolish(self.drop_hint_frame)
+        self.drop_hint_frame.style().polish(self.drop_hint_frame)
+
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
+            self._set_drag_active(True)
             event.acceptProposedAction()
 
+    def dragLeaveEvent(self, event):
+        self._set_drag_active(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event):
+        self._set_drag_active(False)
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
@@ -159,7 +181,7 @@ class InvoicePreviewDialog(QDialog):
             self.lbl_check_badge.setText("Summencheck: OK")
             self.lbl_check_badge.setStyleSheet("color: #16a34a; font-weight: bold;")
         else:
-            self.lbl_check_badge.setText(f"Summencheck: Abweichung {diff_val:+.2f} EUR")
+            self.lbl_check_badge.setText(f"Summencheck: Abweichung {_fmt_de(diff_val, signed=True)} EUR")
             self.lbl_check_badge.setStyleSheet("color: #dc2626; font-weight: bold;")
 
         self.pos_table.setRowCount(len(items))
@@ -181,13 +203,13 @@ class InvoicePreviewDialog(QDialog):
 
             self.pos_table.setItem(row, 0, QTableWidgetItem(desc))
             self.pos_table.setItem(row, 1, QTableWidgetItem(str(p.get("Artikelcode", ""))))
-            qty_item = QTableWidgetItem(f"{float(p.get('Menge', 0.0)):.2f}")
+            qty_item = QTableWidgetItem(_fmt_de(float(p.get("Menge", 0.0))))
             qty_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.pos_table.setItem(row, 2, qty_item)
-            price_item = QTableWidgetItem(f"{float(p.get('Einzelpreis_Roh', 0.0)):.2f}")
+            price_item = QTableWidgetItem(_fmt_de(float(p.get("Einzelpreis_Roh", 0.0))))
             price_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.pos_table.setItem(row, 3, price_item)
-            net_item = QTableWidgetItem(f"{total:.2f}")
+            net_item = QTableWidgetItem(_fmt_de(total))
             net_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.pos_table.setItem(row, 4, net_item)
             self.pos_table.setItem(row, 5, QTableWidgetItem(f"{mwst_frac * 100:.0f}%"))
@@ -198,15 +220,15 @@ class InvoicePreviewDialog(QDialog):
         ritenuta = float(first.get("Ritenuta_EUR", 0.0) or 0.0)
         brutto_calc = netto_sum + mwst_sum
         brutto_xml = first.get("Dokument_Brutto_XML")
-        brutto_xml_str = f"{float(brutto_xml):.2f} EUR" if brutto_xml is not None else "-"
+        brutto_xml_str = f"{_fmt_de(float(brutto_xml))} EUR" if brutto_xml is not None else "-"
         zahl_art = first.get("Zahlungsart", "") or "-"
         faell = first.get("Faelligkeit", "") or "-"
         iban = first.get("Zahlungs_IBAN", "") or "-"
 
         self.lbl_summary.setText(
-            f"<b>Netto gesamt:</b> {netto_sum:.2f} EUR  |  <b>MwSt:</b> {mwst_sum:.2f} EUR  |  "
-            f"<b>Brutto berechnet:</b> {brutto_calc:.2f} EUR  |  <b>XML-Brutto:</b> {brutto_xml_str}<br>"
-            f"<b>Cassa:</b> {cassa_sum:.2f} EUR  |  <b>Bollo:</b> {bollo_sum:.2f} EUR  |  "
-            f"<b>Ritenuta:</b> {ritenuta:.2f} EUR<br>"
+            f"<b>Netto gesamt:</b> {_fmt_de(netto_sum)} EUR  |  <b>MwSt:</b> {_fmt_de(mwst_sum)} EUR  |  "
+            f"<b>Brutto berechnet:</b> {_fmt_de(brutto_calc)} EUR  |  <b>XML-Brutto:</b> {brutto_xml_str}<br>"
+            f"<b>Cassa:</b> {_fmt_de(cassa_sum)} EUR  |  <b>Bollo:</b> {_fmt_de(bollo_sum)} EUR  |  "
+            f"<b>Ritenuta:</b> {_fmt_de(ritenuta)} EUR<br>"
             f"<b>Zahlungsart:</b> {zahl_art}  |  <b>Fälligkeit:</b> {faell}  |  <b>IBAN:</b> {iban}"
         )

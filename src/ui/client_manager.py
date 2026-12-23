@@ -1,5 +1,6 @@
 import os
 from PyQt6.QtCore import Qt
+import qtawesome as qta
 from src.ui.theme import ui_font
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -50,10 +51,19 @@ class ClientManager:
         form1.setContentsMargins(20, 20, 20, 20)
 
         name_entry = QLineEdit()
-        form1.addRow("Firmenname (Ordnername) *", name_entry)
+        if is_edit:
+            name_row = QHBoxLayout()
+            name_row.addWidget(name_entry, stretch=1)
+            btn_rename = QPushButton(" Umbenennen...")
+            btn_rename.setIcon(qta.icon("fa5s.pen", color="#475569"))
+            name_row.addWidget(btn_rename)
+            form1.addRow("Firmenname (Ordnername) *", name_row)
+        else:
+            btn_rename = None
+            form1.addRow("Firmenname (Ordnername) *", name_entry)
 
         forma_combo = QComboBox()
-        forma_combo.addItems(["Srl", "SpA", "snc", "sas", "Ditta Individuale", "Libero Professionista", "Altro"])
+        forma_combo.addItems(["Srl", "SpA", "Snc", "Sas", "Ditta Individuale", "Libero Professionista", "Altro"])
         forma_combo.setCurrentText("Srl")
         form1.addRow("Rechtsform", forma_combo)
 
@@ -99,7 +109,8 @@ class ClientManager:
 
             tmpl_row = QHBoxLayout()
             tmpl_row.addWidget(template_combo, stretch=1)
-            btn_view_tmpl = QPushButton("🔍 Vorlage prüfen")
+            btn_view_tmpl = QPushButton(" Vorlage prüfen")
+            btn_view_tmpl.setIcon(qta.icon("fa5s.search", color="#475569"))
             btn_view_tmpl.clicked.connect(preview_selected_template)
             tmpl_row.addWidget(btn_view_tmpl)
             form1.addRow("Kontenplan Vorlage (ER & AR)", tmpl_row)
@@ -127,7 +138,7 @@ class ClientManager:
 
         desc_text = QTextEdit()
         desc_text.setFixedHeight(150)
-        desc_text.setPlaceholderText("z. B. Metzgerei, Baugewerbe, IT-Beratung – wird direkt an das lokale Modell übergeben.")
+        desc_text.setPlaceholderText("z. B. Metzgerei, Baugewerbe, IT-Beratung – wird zur besseren Kontierung an das KI-Modell übergeben.")
         form1.addRow("Beschreibung\n(Wichtig für KI)", desc_text)
         tabview.addTab(tab1, "Basis & KI")
 
@@ -177,7 +188,12 @@ class ClientManager:
             data = self.controller.get_client_data(edit_client_name)
             if data:
                 if data.get("Rechtsform"):
-                    forma_combo.setCurrentText(data["Rechtsform"])
+                    rf = str(data["Rechtsform"]).strip()
+                    idx_rf = forma_combo.findText(rf, Qt.MatchFlag.MatchFixedString)
+                    if idx_rf >= 0:
+                        forma_combo.setCurrentIndex(idx_rf)
+                    else:
+                        forma_combo.setCurrentText(rf)
                 if data.get("Beschreibung"):
                     desc_text.setPlainText(data["Beschreibung"])
                 if data.get("Partita_IVA"):
@@ -198,7 +214,7 @@ class ClientManager:
                     iban_entry.setText(data["IBAN"])
 
         error_label = QLabel("")
-        error_label.setStyleSheet("color: red; font-weight: bold;")
+        error_label.setStyleSheet("color: #dc2626; font-weight: bold;")
         error_label.setWordWrap(True)
         layout.addWidget(error_label)
 
@@ -236,11 +252,6 @@ class ClientManager:
         layout.addWidget(btn_save)
 
         if is_edit:
-            mgmt_row = QHBoxLayout()
-            btn_rename = QPushButton("✏️ Umbenennen...")
-            btn_delete = QPushButton("🗑️ Kunde löschen")
-            btn_delete.setStyleSheet("background-color: #cc0000; color: white; font-weight: bold;")
-
             def rename_client():
                 new_name, ok = QInputDialog.getText(
                     dialog, "Kunde umbenennen", f"Neuer Name für '{edit_client_name}':", text=edit_client_name
@@ -283,10 +294,15 @@ class ClientManager:
                 else:
                     QMessageBox.warning(dialog, "Fehler", str(res))
 
-            btn_rename.clicked.connect(rename_client)
-            btn_delete.clicked.connect(delete_client)
-            mgmt_row.addWidget(btn_rename)
+            if btn_rename is not None:
+                btn_rename.clicked.connect(rename_client)
+
+            mgmt_row = QHBoxLayout()
             mgmt_row.addStretch()
+            btn_delete = QPushButton(" Kunde löschen")
+            btn_delete.setIcon(qta.icon("fa5s.trash-alt", color="#ffffff"))
+            btn_delete.setObjectName("DangerBtn")
+            btn_delete.clicked.connect(delete_client)
             mgmt_row.addWidget(btn_delete)
             layout.addLayout(mgmt_row)
 

@@ -8,3 +8,4 @@ PyQt6
 qtawesome
 alembic
 httpx
+keyring

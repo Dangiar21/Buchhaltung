@@ -5,11 +5,24 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.core.cache_matcher import SupplierCacheIndex, normalize_cache_lookup
 from src.core.config import ConfigManager
-from src.core.llm_provider import LLMProvider, LLMProviderError, build_ollama_provider_from_config
+from src.core.llm_provider import (
+    PROVIDER_PRESETS,
+    LLMProvider,
+    LLMProviderError,
+    QuotaOrLimitError,
+    build_llm_provider_from_config,
+    call_chat_json,
+)
+from src.core.privacy import (
+    LLM_ALLOWED_FIELDS_LOCAL,
+    build_pii_blocklist,
+    redact_pii_text,
+    sanitize_item_for_llm,
+)
 from src.core.text_utils import (
     build_cache_context,
     extract_signal_words,
@@ -20,21 +33,8 @@ from src.core.text_utils import (
 
 logger = logging.getLogger(__name__)
 
-# Strenge Datenschutz-Allowlist: NUR diese Felder dürfen jemals an das LLM gehen.
-# NICHT erlaubt: Kunde, Kunden ID, Liefer ID, Rechnungsnummer, Datum, Kennzeichen (Targa),
-# Einzelpreis, Gesamtpreis, Menge, Dateiname, Zahlungs_IBAN.
-LLM_ALLOWED_FIELDS: Tuple[str, ...] = (
-    "Lieferant",
-    "Beschreibung",
-    "Desc_Norm",
-    "Artikelcode",
-    "Fahrzeugtyp",
-    "MwSt (%)",
-    "Natura",
-    "Esigibilita_IVA",
-    "CdC",
-    "Rechnung_Kontext",
-)
+# Abwärtskompatibler Export der Allowlist
+LLM_ALLOWED_FIELDS: Tuple[str, ...] = LLM_ALLOWED_FIELDS_LOCAL
 
 
 def build_stage1_schema(valid_konten: Optional[List[str]] = None) -> dict:
@@ -60,6 +60,45 @@ def build_stage1_schema(valid_konten: Optional[List[str]] = None) -> dict:
             }
         },
         "required": ["items"],
+    }
+
+
+def build_compact_stage1_schema(valid_konten: Optional[List[str]] = None) -> dict:
+    """Kompaktes 2-Stufen-Schema OHNE ungenutztes 'gedankengang'-Feld."""
+    konto_prop: dict = {"type": "string"}
+    if valid_konten:
+        enum_vals = list(dict.fromkeys(valid_konten + ["???"]))
+        konto_prop["enum"] = enum_vals
+    return {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "konfidenz": {"type": "integer", "minimum": 1, "maximum": 10},
+                        "konto": konto_prop,
+                    },
+                    "required": ["id", "konfidenz", "konto"],
+                },
+            }
+        },
+        "required": ["items"],
+    }
+
+
+def build_flat_map_schema(batch_len: int, valid_konten: Optional[List[str]] = None) -> dict:
+    """Flaches JSON-Objekt {"0": "104 / 810001", ...} für minimalen Token-Output im 1-Stufen-Modus."""
+    konto_prop: dict = {"type": "string"}
+    if valid_konten:
+        konto_prop["enum"] = list(dict.fromkeys(valid_konten + ["???"]))
+    keys = [str(i) for i in range(max(0, batch_len))]
+    return {
+        "type": "object",
+        "properties": {k: dict(konto_prop) for k in keys},
+        "required": keys,
     }
 
 
@@ -99,20 +138,44 @@ def _parse_konten_entries(kontenplan_text: str) -> List[Dict[str, str]]:
 
         return parse_kontenplan(kontenplan_text)
     except Exception:
-        # Fallback ohne PyQt6-Abhängigkeit
+        # Fallback ohne PyQt6-Abhängigkeit (gleiche tolerante Muster wie kontenplan_editor.py)
         entries: List[Dict[str, str]] = []
-        pattern = re.compile(r"^(?:-\s*)?(?:Konto\s+)?(\d+(?:\s*/\s*[\w]+)?)\s*[:–-]\s*(.+)$", re.IGNORECASE)
+        header_pattern = re.compile(
+            r"^(?:-\s*)?(?:Konto\s+)?(\d[\w./\-]*(?:\s*/\s*[\w./\-]+)*)\s*[:–—-]\s*(.+)$",
+            re.IGNORECASE,
+        )
+        space_pattern = re.compile(
+            r"^(?:-\s*)?(?:Konto\s+)?(\d+(?:\s*/\s*[\w.\-]+|\.\d+(?:\.\d+)*)|\d{4,})\s+([A-Za-zÄÖÜäöüß].+)$",
+            re.IGNORECASE,
+        )
+        iso_date_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}\b")
+        unit_start_pattern = re.compile(r"^(?:EUR|USD|CHF|KG|STK|PZ|LT|ML|CM|MM|PROZENT)\b", re.IGNORECASE)
         cur = None
         for line in kontenplan_text.splitlines():
             s = line.strip()
             if not s:
                 continue
-            m = pattern.match(s)
+            if s.startswith("(") or iso_date_pattern.match(s):
+                if cur:
+                    cur["beschreibung"] = (cur["beschreibung"] + " " + s).strip()
+                continue
+            m = header_pattern.match(s)
             if m:
                 if cur:
                     entries.append(cur)
                 cur = {"konto": m.group(1).strip(), "name": m.group(2).strip(), "beschreibung": ""}
-            elif cur:
+                continue
+            m_sp = space_pattern.match(s)
+            if m_sp:
+                code = m_sp.group(1).strip()
+                name = m_sp.group(2).strip()
+                is_year = code.isdigit() and len(code) == 4 and 1900 <= int(code) <= 2099
+                if not is_year and not unit_start_pattern.match(name):
+                    if cur:
+                        entries.append(cur)
+                    cur = {"konto": code, "name": name, "beschreibung": ""}
+                    continue
+            if cur:
                 cur["beschreibung"] = (cur["beschreibung"] + " " + s).strip()
         if cur:
             entries.append(cur)
@@ -141,9 +204,9 @@ def filter_kontenplan_for_batch(
     chunk: List[Dict[str, Any]],
     max_accounts: int = 35,
 ) -> Tuple[str, List[str]]:
-    """Filtert große Kontenpläne (> max_accounts) pro Batch auf die Top-Kandidatenkonten vor.
+    """Filtert sehr große Kontenpläne (> max_accounts) auf die Top-Kandidatenkonten vor.
 
-    Bei kleinen Kontenplänen (<= max_accounts) bleibt der Text bit-identisch (optimaler KV-Prefix-Cache!).
+    Bei Kontenplänen <= max_accounts bleibt der Text bit-identisch (optimaler KV-Prefix-Cache!).
     """
     entries = _parse_konten_entries(kontenplan_text)
     if not entries:
@@ -158,9 +221,9 @@ def filter_kontenplan_for_batch(
                 codes.append(c)
         return kontenplan_text, codes
 
-    # Suchbegriffe & Signalwörter des gesamten Batches sammeln
     batch_text = " ".join(
-        f"{it.get('Lieferant', '')} {it.get('Beschreibung', '')} {it.get('Desc_Norm', '')} {it.get('Rechnung_Kontext', '')} {it.get('Fahrzeugtyp', '')}"
+        f"{it.get('Lieferant', '')} {it.get('Beschreibung', '')} {it.get('Desc_Norm', '')} "
+        f"{it.get('Rechnung_Kontext', '')} {it.get('Fahrzeugtyp', '')}"
         for it in chunk
     )
     batch_tokens = _tokenize_for_scoring(batch_text)
@@ -172,7 +235,6 @@ def filter_kontenplan_for_batch(
         e_tokens = _tokenize_for_scoring(e_text)
         e_signals = extract_signal_words(e_text)
         score = len(batch_signals & e_signals) * 6 + len(batch_tokens & e_tokens) * 2
-        # Teilstring-Bonus für kurze wichtige Wortstämme
         e_lower = e_text.lower()
         for tok in batch_tokens:
             if len(tok) >= 4 and tok[:5] in e_lower:
@@ -203,11 +265,17 @@ def select_few_shot_examples(
     confirmed_entries: List[Dict[str, Any]],
     chunk: List[Dict[str, Any]],
     max_examples: int = 8,
+    *,
+    is_er: bool = True,
+    strict_cloud: bool = False,
+    send_supplier: bool = True,
+    blocklist: Optional[Iterable[str]] = None,
 ) -> str:
-    """Wählt relevante bestätigte Cache-Einträge als kompakte Few-Shot-Beispiele für den Prompt."""
+    """Wählt relevante bestätigte Cache-Einträge als kompakte, PII-bereinigte Few-Shot-Beispiele."""
     if not confirmed_entries or not chunk:
         return ""
 
+    allow_supplier = bool(is_er and send_supplier)
     chunk_suppliers = {str(it.get("Lieferant", "")).strip().upper() for it in chunk if it.get("Lieferant")}
     chunk_text = " ".join(f"{it.get('Beschreibung', '')} {it.get('Desc_Norm', '')}" for it in chunk)
     chunk_tokens = _tokenize_for_scoring(chunk_text)
@@ -222,7 +290,7 @@ def select_few_shot_examples(
         if not code:
             continue
         score = 0
-        if sup and sup in chunk_suppliers:
+        if allow_supplier and sup and sup in chunk_suppliers:
             score += 5
         e_signals = extract_signal_words(desc)
         score += len(chunk_signals & e_signals) * 3
@@ -233,20 +301,40 @@ def select_few_shot_examples(
     if not scored:
         return ""
     scored.sort(key=lambda x: -x[0])
-    lines = ["BESTÄTIGTE REFERENZBEISPIELE DIESES MANDANTEN:"]
+
+    extra_blocklist = list(blocklist or ())
+    if strict_cloud and not allow_supplier:
+        extra_blocklist.extend(sup for _, sup, _, _, _ in scored[:max_examples] if sup)
+    active_blocklist = build_pii_blocklist(extra_terms=extra_blocklist) if (strict_cloud or blocklist) else []
+
+    lines = ["BESTÄTIGTE REFERENZBEISPIELE:"]
     for _, sup, desc, ctx, code in scored[:max_examples]:
-        ctx_part = f" [Kontext: {ctx}]" if ctx else ""
-        lines.append(f"- {sup} | {desc}{ctx_part} -> {code}")
-    return "\n".join(lines)
+        desc_out = redact_pii_text(desc, active_blocklist) if active_blocklist else desc
+        ctx_out = redact_pii_text(ctx, active_blocklist) if (active_blocklist and ctx) else ctx
+        if not desc_out:
+            continue
+        ctx_part = f" [Kontext: {ctx_out}]" if ctx_out else ""
+        if allow_supplier and sup:
+            sup_out = redact_pii_text(sup, active_blocklist) if active_blocklist else sup
+            prefix = f"{sup_out} | " if sup_out else ""
+        else:
+            prefix = ""
+        lines.append(f"- {prefix}{desc_out}{ctx_part} -> {code}")
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def _normalize_konto_against_valid(konto_raw: str, valid_konten: List[str]) -> Optional[str]:
-    """Prüft ein LLM-Konto hart gegen den Kontenplan und normalisiert eindeutige Unterkonten."""
-    cleaned = strip_konto_display_name(konto_raw)
+    """Fail-Closed-Firewall: prüft ein LLM-Konto hart gegen den Kontenplan.
+
+    Gibt None zurück, wenn valid_konten leer ist oder der Code nicht eindeutig im Plan existiert.
+    """
+    raw = str(konto_raw or "").strip().strip("`\"'")
+    cleaned = strip_konto_display_name(raw)
     if not cleaned or cleaned == "???":
         return None
     if not valid_konten:
-        return cleaned
+        # Fail-Closed: ohne geparsten Kontenplan niemals ungeprüfte LLM-Konten übernehmen!
+        return None
     if cleaned in valid_konten:
         return cleaned
 
@@ -262,15 +350,6 @@ def _normalize_konto_against_valid(konto_raw: str, valid_konten: List[str]) -> O
         return matches[0]
 
     return None
-
-
-def sanitize_item_for_llm(item: Dict[str, Any]) -> Dict[str, Any]:
-    """Filtert ein Positions-Dict strikt auf die Datenschutz-Allowlist."""
-    sanitized: Dict[str, Any] = {}
-    for field in LLM_ALLOWED_FIELDS:
-        if field in item and item[field] is not None and str(item[field]).strip() != "":
-            sanitized[field] = item[field]
-    return sanitized
 
 
 def ensure_konten_template(nutzerdaten_dir: str, base_dir: Optional[str] = None) -> None:
@@ -293,7 +372,7 @@ def read_kontenplan_text(nutzerdaten_dir: str, is_er: bool = True) -> str:
                 return f.read()
         except Exception as e:
             logger.warning("Kontenplan konnte nicht gelesen werden (%s): %s", txt_path, e)
-    return "Kein Kontenplan hinterlegt."
+    return ""
 
 
 def build_system_instruction(
@@ -302,22 +381,27 @@ def build_system_instruction(
     client_rechtsform: str = "",
     is_stage2: bool = False,
     is_er: bool = True,
+    output_mode: Optional[str] = None,
+    blocklist: Optional[Iterable[str]] = None,
 ) -> str:
     typ_prefix = "ER" if is_er else "AR"
+    mode = output_mode or ("stage2" if is_stage2 else "flat")
+
+    safe_desc = redact_pii_text(client_description, blocklist) if (client_description and blocklist) else client_description
     client_lines = []
     if client_rechtsform and client_rechtsform.strip():
         client_lines.append(f"Rechtsform: {client_rechtsform.strip()}")
-    if client_description and client_description.strip():
-        client_lines.append(f"Branche/Tätigkeit: {client_description.strip()}")
+    if safe_desc and safe_desc.strip():
+        client_lines.append(f"Branche/Tätigkeit: {safe_desc.strip()}")
     client_info = ""
     if client_lines:
         client_info = "Informationen zum Kundenunternehmen:\n" + "\n".join(client_lines) + "\n\n"
 
     instruction = (
-        "Du bist ein lokaler KI-Buchhalter für den italienischen SDI-Standard (Südtirol, DE & IT).\n"
-        "Deine Aufgabe ist es, Rechnungs-Artikel einem passenden FIBU-Konto zuzuordnen.\n\n"
+        "Du bist ein KI-Buchhalter für den italienischen SDI-Standard (Südtirol, DE & IT).\n"
+        "Deine Aufgabe ist es, Rechnungs-Artikel exakt einem vorhandenen FIBU-Konto zuzuordnen.\n\n"
         "SPRACHHINWEIS (DEUTSCH & ITALIENISCH):\n"
-        "- Beschreibungen, Lieferanten und Kontenpläne können in Deutsch, Italienisch oder gemischt vorliegen.\n"
+        "- Beschreibungen und Kontenpläne können in Deutsch, Italienisch oder gemischt vorliegen.\n"
         "- Analysiere Begriffe in beiden Sprachen gleichwertig.\n\n"
         f"{client_info}"
         f"HINTERGRUND ({typ_prefix}-Kontenplan):\n"
@@ -325,24 +409,44 @@ def build_system_instruction(
         "REGELN FÜR DIE AUSGABE:\n"
         "1. Du erhältst eine Liste von Artikeln im Format: ID: [id] | Eigenschaft: Wert | ...\n"
         "2. Bestimme für JEDEN Artikel das passendste Konto AUSSCHLIESSLICH aus dem obigen Kontenplan.\n"
-        "3. Antworte AUSSCHLIESSLICH mit dem geforderten JSON-Schema.\n"
-        "4. Gib nur die exakte Kontonummer aus dem Kontenplan an (z. B. '100 / 801001'), ohne Bezeichnung.\n"
-        "5. Berücksichtige zwingend Branche, Lieferant, Fahrzeugtyp/Kontext sowie MwSt/Natura/Esigibilita_IVA.\n"
+        "   Erfinde NIEMALS eine Kontonummer. Ist kein Konto passend/klar, gib '???' aus.\n"
+        "3. Antworte AUSSCHLIESSLICH mit gültigem, kompaktem JSON ohne Zusatztext oder Begründung.\n"
+        "4. Gib nur die exakte Kontonummer an (z. B. '104/810001' oder '104 / 810001'), ohne Bezeichnung.\n"
+        "5. Berücksichtige zwingend Branche, Fahrzeugtyp/Kontext sowie MwSt/Natura/Esigibilita_IVA.\n"
     )
-    if not is_stage2:
+    if mode == "two_stage_s1_reasoning":
         instruction += (
-            "6. Für jeden Artikel im Array 'items': 'id' (String), 'gedankengang' (1 kurzer Satz), "
-            "'konfidenz' (Ganzzahl 1-10) und 'konto' (exakte Kontonummer oder '???' falls völlig unklar).\n"
+            "6. JSON-Format: {\"items\":[{\"id\":\"0\",\"gedankengang\":\"1 kurzer Satz\",\"konfidenz\":9,\"konto\":\"104/810001\"},...]}\n"
+            "   (konfidenz = ehrliche Ganzzahl 1-10: 9-10 sehr sicher, 6-8 eher sicher, 1-5 unsicher/'???').\n"
+        )
+    elif mode == "two_stage_s1":
+        instruction += (
+            "6. JSON-Format: {\"items\":[{\"id\":\"0\",\"konfidenz\":9,\"konto\":\"104/810001\"},...]}\n"
+            "   (konfidenz = ehrliche Ganzzahl 1-10; kein gedankengang!).\n"
+        )
+    elif mode == "stage2":
+        instruction += (
+            "6. JSON-Format: {\"0\":\"104/810001\",\"1\":\"104/810002\",...} "
+            "(für jede ID das passendste vorhandene Konto oder '???').\n"
         )
     else:
         instruction += (
-            "6. Für jeden Artikel im Array 'items': 'id' (String) und 'konto' (exakte Kontonummer). "
-            "Wähle das wahrscheinlichste vorhandene Konto.\n"
+            "6. JSON-Format: {\"0\":\"104/810001\",\"1\":\"104/810002\",...} "
+            "(genau ein Schlüssel pro ID, kein Wrapper-Array, keine Begründung).\n"
         )
     return instruction
 
 
-def format_items_prompt(chunk: List[Dict[str, Any]], header: str, few_shot_block: str = "") -> str:
+def format_items_prompt(
+    chunk: List[Dict[str, Any]],
+    header: str,
+    few_shot_block: str = "",
+    *,
+    is_er: bool = True,
+    strict_cloud: bool = False,
+    send_supplier: bool = True,
+    blocklist: Optional[Iterable[str]] = None,
+) -> str:
     """Baut den Prompt-Text ausschließlich aus sanitizeten Allowlist-Feldern (+ optionalen Few-Shot-Beispielen)."""
     lines = []
     if few_shot_block:
@@ -350,7 +454,13 @@ def format_items_prompt(chunk: List[Dict[str, Any]], header: str, few_shot_block
         lines.append("")
     lines.append(header)
     for local_idx, item in enumerate(chunk):
-        safe_item = sanitize_item_for_llm(item)
+        safe_item = sanitize_item_for_llm(
+            item,
+            is_er=is_er,
+            strict_cloud=strict_cloud,
+            send_supplier=send_supplier,
+            blocklist=blocklist,
+        )
         parts = [f"ID: {local_idx}"]
         ctx = str(safe_item.get("Rechnung_Kontext", "")).strip()
         for k, v in safe_item.items():
@@ -367,22 +477,33 @@ def format_items_prompt(chunk: List[Dict[str, Any]], header: str, few_shot_block
     return "\n".join(lines)
 
 
+def _normalize_entry_dict(entry: dict) -> dict:
+    """Normalisiert kompakte ('k'/'c') und klassische ('konto'/'konfidenz') Antwort-Keys."""
+    out = dict(entry)
+    if "konto" not in out and "k" in out:
+        out["konto"] = out["k"]
+    if "konfidenz" not in out and "c" in out:
+        out["konfidenz"] = out["c"]
+    return out
+
+
 def _extract_items_list(response_obj: Any) -> List[dict]:
     if isinstance(response_obj, dict):
         if isinstance(response_obj.get("items"), list):
-            return [x for x in response_obj["items"] if isinstance(x, dict)]
+            return [_normalize_entry_dict(x) for x in response_obj["items"] if isinstance(x, dict)]
         out = []
         for k, v in response_obj.items():
-            if str(k).isdigit():
+            key_s = str(k).strip()
+            if key_s.isdigit():
                 if isinstance(v, dict):
-                    entry = dict(v)
-                    entry.setdefault("id", str(k))
+                    entry = _normalize_entry_dict(v)
+                    entry.setdefault("id", key_s)
                     out.append(entry)
                 elif isinstance(v, str):
-                    out.append({"id": str(k), "konto": v})
+                    out.append({"id": key_s, "konto": v})
         return out
     if isinstance(response_obj, list):
-        return [x for x in response_obj if isinstance(x, dict)]
+        return [_normalize_entry_dict(x) for x in response_obj if isinstance(x, dict)]
     return []
 
 
@@ -391,11 +512,61 @@ def _load_runtime_ai_settings(config: Optional[dict] = None) -> dict:
         cfg = dict(config)
     else:
         cfg = ConfigManager(os.path.join(get_project_root(), "config.json")).config
+
+    provider_id = str(cfg.get("ai_provider") or "ollama").strip().lower()
+    if provider_id not in PROVIDER_PRESETS:
+        provider_id = "ollama"
+    preset = PROVIDER_PRESETS[provider_id]
+
+    if provider_id == "ollama":
+        stage1_model = str(cfg.get("ollama_model_stage1") or "gemma4:26b").strip()
+        s2_single = str(cfg.get("ollama_model_stage2") or "").strip()
+        stage2_models = [s2_single] if (s2_single and s2_single != stage1_model) else []
+        batch_size = max(1, min(50, int(cfg.get("ollama_batch_size", 20))))
+        stage2_batch_size = max(1, min(batch_size, 15))
+        fast_json = bool(cfg.get("ollama_fast_json", True))
+        include_reasoning = False
+        send_supplier = True
+        privacy_confirmed = True
+        waterfall_enabled = bool(stage2_models)
+    else:
+        stage1_model = str(cfg.get("api_model_stage1") or preset.get("default_model") or "").strip()
+        waterfall_enabled = bool(cfg.get("api_waterfall_enabled", True))
+        raw_wf = cfg.get("api_stage2_waterfall")
+        if isinstance(raw_wf, str):
+            wf_list = [m.strip() for m in raw_wf.split(",") if m.strip()]
+        elif isinstance(raw_wf, (list, tuple)):
+            wf_list = [str(m).strip() for m in raw_wf if str(m).strip()]
+        else:
+            wf_list = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]
+        legacy_s2 = str(cfg.get("api_model_stage2") or "").strip()
+        if waterfall_enabled:
+            stage2_models = [m for m in dict.fromkeys(wf_list) if m and m != stage1_model]
+            if not stage2_models and legacy_s2 and legacy_s2 != stage1_model:
+                stage2_models = [legacy_s2]
+        else:
+            stage2_models = [legacy_s2] if (legacy_s2 and legacy_s2 != stage1_model) else []
+        batch_size = max(1, min(50, int(cfg.get("api_batch_size", 25))))
+        stage2_batch_size = max(1, min(50, int(cfg.get("api_stage2_batch_size", 25))))
+        fast_json = True
+        include_reasoning = bool(cfg.get("api_include_reasoning", True)) and bool(stage2_models)
+        send_supplier = bool(cfg.get("api_send_supplier_name", False))
+        privacy_confirmed = bool(cfg.get("api_privacy_confirmed", False))
+
     return {
-        "stage1_model": str(cfg.get("ollama_model_stage1") or "gemma4:26b").strip(),
-        "stage2_model": str(cfg.get("ollama_model_stage2") or "").strip(),
+        "provider_id": provider_id,
+        "provider_label": str(preset.get("label") or provider_id),
+        "stage1_model": stage1_model,
+        "stage2_model": stage2_models[0] if stage2_models else "",
+        "stage2_models": stage2_models,
+        "waterfall_enabled": waterfall_enabled,
+        "include_reasoning": include_reasoning,
         "confidence_threshold": max(1, min(10, int(cfg.get("confidence_threshold", 8)))),
-        "batch_size": max(1, min(30, int(cfg.get("ollama_batch_size", 8)))),
+        "batch_size": batch_size,
+        "stage2_batch_size": stage2_batch_size,
+        "fast_json": fast_json,
+        "send_supplier": send_supplier,
+        "privacy_confirmed": privacy_confirmed,
         "config": cfg,
     }
 
@@ -420,23 +591,36 @@ async def async_classify_items_with_ai(
     cancel_event: Optional[threading.Event] = None,
     progress_callback: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, str]:
-    """Klassifiziert unbekannte Artikel lokal via Ollama (enum-Schema, Vorfilterung, Few-Shot, ETA)."""
+    """Klassifiziert unbekannte Artikel via lokalem Ollama oder optionaler Cloud-API.
+
+    Sicherheitsgarantien:
+    - Fail-Closed-Firewall: ohne geparsten Kontenplan oder bei ungültigen Konten wird nichts übernommen.
+    - Strikte Datenminimierung & PII-Redaktion (bei AR wird "Lieferant" niemals übertragen!).
+    - Flaches JSON ohne 'gedankengang' + KV-Prefix-Cache-Erhalt durch einmalige Vorfilterung.
+    """
     if not items_to_classify:
         return {}
 
     settings = _load_runtime_ai_settings(config)
     stage1_model = settings["stage1_model"]
-    stage2_model = settings["stage2_model"]
+    stage2_models = list(settings["stage2_models"])
+    stage2_batch_size = settings["stage2_batch_size"]
+    include_reasoning = settings["include_reasoning"]
     threshold = settings["confidence_threshold"]
     batch_size = settings["batch_size"]
-    use_two_stage = bool(stage2_model and stage2_model != stage1_model)
+    fast_json = settings["fast_json"]
+    send_supplier = settings["send_supplier"]
+    use_two_stage = bool(stage2_models)
 
     cache_lookup: Dict[Tuple[str, str, str], dict] = {}
     confirmed_examples: List[dict] = []
+    client_data: Optional[dict] = None
     if db is not None and client_name:
         cache_lookup = normalize_cache_lookup(db.get_cache_lookup(client_name))
         if hasattr(db, "get_confirmed_cache_examples"):
             confirmed_examples = db.get_confirmed_cache_examples(client_name, limit=60)
+        if hasattr(db, "get_client"):
+            client_data = db.get_client(client_name)
     cache_index = SupplierCacheIndex(cache_lookup)
 
     results: Dict[str, str] = {}
@@ -445,7 +629,7 @@ async def async_classify_items_with_ai(
 
     # 1. Cache-Prüfung (exakt, Artikelcode, P.IVA/Name & bestätigtes Fuzzy)
     for item in items_to_classify:
-        supplier = str(item.get("Lieferant", "Unbekannt") or "Unbekannt").strip().upper()
+        supplier = str(item.get("_cache_supplier") or item.get("Lieferant") or "Unbekannt").strip().upper()
         desc = str(item.get("Desc_Norm") or item.get("Beschreibung") or "").strip().upper()
         raw_ctx = str(item.get("Rechnung_Kontext") or "").strip().upper()
         cache_ctx = build_cache_context(raw_ctx, natura=item.get("Natura", ""), is_er=is_er)
@@ -487,24 +671,75 @@ async def async_classify_items_with_ai(
         logger.info("Alle %d Positionen waren bereits im Cache!", len(items_to_classify))
         return results
 
-    active_provider = provider or build_ollama_provider_from_config(settings["config"], model_override=stage1_model)
+    # 2. Fail-Closed Kontenplan-Prüfung VOR jedem KI-Aufruf
+    full_kontenplan_text = read_kontenplan_text(nutzerdaten_dir, is_er=is_er)
+    full_valid_konten = extract_valid_konten(full_kontenplan_text)
+    if not full_valid_konten:
+        logger.error(
+            "[KI abgebrochen] Kontenplan (%s) enthält 0 erkennbare Konten. "
+            "Zur Vermeidung erfundener Konten wird keine KI-Zuordnung durchgeführt.",
+            "ER" if is_er else "AR",
+        )
+        return results
+
+    # 3. Provider initialisieren & Datenschutz-Gate prüfen
+    active_provider = provider or build_llm_provider_from_config(settings["config"], model_override=stage1_model)
+    is_cloud = bool(getattr(active_provider, "is_cloud", False))
+
+    if is_cloud and not settings["privacy_confirmed"]:
+        if provider is None or settings["config"].get("api_privacy_confirmed") is False:
+            logger.warning(
+                "[KI übersprungen] Cloud-API ist gewählt, aber der Datenschutz-Hinweis in den Einstellungen "
+                "wurde noch nicht bestätigt."
+            )
+            return results
 
     ok, msg = active_provider.check_health(required_model=stage1_model)
     if not ok:
         logger.warning("[KI übersprungen] %s", msg)
         return results
 
-    full_kontenplan_text = read_kontenplan_text(nutzerdaten_dir, is_er=is_er)
+    # 4. PII-Sperrliste (Mandantenname, P.IVA, CF, IBAN, SDI) nur lokal für Redaktion!
+    pii_blocklist = build_pii_blocklist(client_name=client_name, client_data=client_data)
+
+    # 5. Kontenplan vorbereiten:
+    #    - Cloud-API: IMMER vollständiger Kontenplan (kein blindes Wegfiltern!)
+    #    - Ollama: vollständig bis 60 Konten; >60 EINMAL pro Lauf vorfiltern (erhält KV-Prefix-Cache!)
+    if is_cloud or len(full_valid_konten) <= 60:
+        plan_text_s1 = full_kontenplan_text
+        valid_konten_s1 = full_valid_konten
+    else:
+        plan_text_s1, valid_konten_s1 = filter_kontenplan_for_batch(
+            full_kontenplan_text, items_for_llm, max_accounts=60
+        )
+
+    if use_two_stage:
+        s1_output_mode = "two_stage_s1_reasoning" if (include_reasoning and is_cloud) else "two_stage_s1"
+    else:
+        s1_output_mode = "flat"
+    sys_prompt_s1 = build_system_instruction(
+        kontenplan_text=plan_text_s1,
+        client_description=client_description,
+        client_rechtsform=client_rechtsform,
+        is_stage2=False,
+        is_er=is_er,
+        output_mode=s1_output_mode,
+        blocklist=pii_blocklist if is_cloud else None,
+    )
+
     chunks_s1 = [items_for_llm[i : i + batch_size] for i in range(0, len(items_for_llm), batch_size)]
     sem = asyncio.Semaphore(1)
     uncertain_items: List[Dict[str, Any]] = []
+    mode_label = "Cloud-API" if is_cloud else "lokal"
 
     logger.info(
-        "Analysiere %d neue Positionen lokal mit Ollama (%s, %d Batch(es) à max. %d)...",
+        "Analysiere %d neue Positionen (%s: %s, %d Batch(es) à max. %d, %d Konten)...",
         len(items_for_llm),
+        mode_label,
         stage1_model,
         len(chunks_s1),
         batch_size,
+        len(valid_konten_s1),
     )
 
     async with active_provider:
@@ -513,34 +748,54 @@ async def async_classify_items_with_ai(
             if cancel_event and cancel_event.is_set():
                 break
 
-            filtered_text, valid_konten = filter_kontenplan_for_batch(full_kontenplan_text, chunk, max_accounts=35)
-            sys_prompt_s1 = build_system_instruction(
-                kontenplan_text=filtered_text,
-                client_description=client_description,
-                client_rechtsform=client_rechtsform,
-                is_stage2=False,
+            if fast_json:
+                stage1_schema = None
+            elif use_two_stage:
+                stage1_schema = build_compact_stage1_schema(valid_konten_s1)
+            else:
+                stage1_schema = build_flat_map_schema(len(chunk), valid_konten_s1)
+
+            if use_two_stage:
+                max_out_tokens = (
+                    max(512, len(chunk) * 90 + 128)
+                    if (include_reasoning and is_cloud)
+                    else max(256, len(chunk) * 48 + 64)
+                )
+            else:
+                max_out_tokens = max(160, len(chunk) * 24 + 64)
+            few_shot = select_few_shot_examples(
+                confirmed_examples,
+                chunk,
+                max_examples=8,
                 is_er=is_er,
+                strict_cloud=is_cloud,
+                send_supplier=send_supplier,
+                blocklist=pii_blocklist if is_cloud else None,
             )
-            stage1_schema = build_stage1_schema(valid_konten)
-            few_shot = select_few_shot_examples(confirmed_examples, chunk, max_examples=8)
             user_prompt = format_items_prompt(
                 chunk,
                 "Bitte klassifiziere folgende Rechnungspositionen (DE/IT):",
                 few_shot_block=few_shot,
+                is_er=is_er,
+                strict_cloud=is_cloud,
+                send_supplier=send_supplier,
+                blocklist=pii_blocklist if is_cloud else None,
             )
 
             t0 = time.perf_counter()
             async with sem:
                 try:
-                    response_obj = await active_provider.chat_json(
+                    response_obj = await call_chat_json(
+                        active_provider,
                         system_prompt=sys_prompt_s1,
                         user_prompt=user_prompt,
                         json_schema=stage1_schema,
                         model=stage1_model,
                         temperature=0.1,
+                        max_output_tokens=max_out_tokens,
                     )
                 except LLMProviderError as e:
-                    logger.error("Lokaler KI-Fehler (Stufe 1 Batch %d/%d): %s", idx + 1, len(chunks_s1), e)
+                    logger.error("KI-Fehler (Stufe 1 Batch %d/%d): %s", idx + 1, len(chunks_s1), e)
                     continue
             dt = time.perf_counter() - t0
             elapsed_total += dt
@@ -555,7 +810,7 @@ async def async_classify_items_with_ai(
                 if not (0 <= local_idx < len(chunk)):
                     continue
                 raw_konto = str(entry.get("konto", "")).strip()
-                normalized_konto = _normalize_konto_against_valid(raw_konto, valid_konten)
+                normalized_konto = _normalize_konto_against_valid(raw_konto, valid_konten_s1)
                 if not normalized_konto:
                     if raw_konto and raw_konto != "???":
                         rejected_hallucinations += 1
@@ -606,47 +861,124 @@ async def async_classify_items_with_ai(
             else:
                 logger.info("[PROGRESS:%d]", pct)
 
-        # Optionale Stufe 2
+        # Optionale Stufe 2 (Wasserfall über stage2_models mit sofortigem Quoten-Failover)
+        s1_solved_count = sum(1 for item in items_for_llm if item["id"] in results)
+        s2_solved_count = 0
+        s2_used_models: List[str] = []
         if use_two_stage and uncertain_items and not (cancel_event and cancel_event.is_set()):
-            s2_ok, s2_msg = active_provider.check_health(required_model=stage2_model)
-            if not s2_ok:
-                logger.warning("[Stufe 2 übersprungen] %s", s2_msg)
-            else:
-                s2_batch_size = max(1, min(batch_size, 6))
-                chunks_s2 = [uncertain_items[i : i + s2_batch_size] for i in range(0, len(uncertain_items), s2_batch_size)]
-                logger.info("Stufe 2 (%s): prüfe %d unsichere Fälle...", stage2_model, len(uncertain_items))
+            logger.info(
+                "Stufe 1 beendet: %d/%d Positionen direkt gelöst (Konfidenz >= %d/10), %d für Stufe 2 vorgemerkt.",
+                s1_solved_count,
+                len(items_for_llm),
+                threshold,
+                len(uncertain_items),
+            )
+            # Bei lokalem Ollama vorher Health-Check auf dem Zielmodell; bei Cloud direkt Wasserfall-Failover!
+            available_s2 = list(stage2_models)
+            if not is_cloud:
+                s2_ok, s2_msg = active_provider.check_health(required_model=available_s2[0])
+                if not s2_ok:
+                    logger.warning("[Stufe 2 übersprungen] %s", s2_msg)
+                    available_s2 = []
 
+            if available_s2:
+                s2_batch_sz = max(1, min(stage2_batch_size, 50))
+                chunks_s2 = [
+                    uncertain_items[i : i + s2_batch_sz]
+                    for i in range(0, len(uncertain_items), s2_batch_sz)
+                ]
+                sys_prompt_s2 = build_system_instruction(
+                    kontenplan_text=plan_text_s1,
+                    client_description=client_description,
+                    client_rechtsform=client_rechtsform,
+                    is_stage2=True,
+                    is_er=is_er,
+                    output_mode="stage2",
+                    blocklist=pii_blocklist if is_cloud else None,
+                )
+                logger.info(
+                    "Stufe 2 Wasserfall (%s): prüfe %d unsichere Fälle in %d Batch(es) à max. %d...",
+                    " -> ".join(available_s2),
+                    len(uncertain_items),
+                    len(chunks_s2),
+                    s2_batch_sz,
+                )
+
+                active_wf_idx = 0
+                exhausted_all = False
                 for idx, chunk in enumerate(chunks_s2):
-                    if cancel_event and cancel_event.is_set():
+                    if exhausted_all or (cancel_event and cancel_event.is_set()):
                         break
-                    filtered_text, valid_konten = filter_kontenplan_for_batch(full_kontenplan_text, chunk, max_accounts=35)
-                    sys_prompt_s2 = build_system_instruction(
-                        kontenplan_text=filtered_text,
-                        client_description=client_description,
-                        client_rechtsform=client_rechtsform,
-                        is_stage2=True,
+                    stage2_schema = None if fast_json else build_flat_map_schema(len(chunk), valid_konten_s1)
+                    max_out_s2 = max(512, len(chunk) * 40 + 256) if is_cloud else max(192, len(chunk) * 28 + 64)
+                    few_shot = select_few_shot_examples(
+                        confirmed_examples,
+                        chunk,
+                        max_examples=8,
                         is_er=is_er,
+                        strict_cloud=is_cloud,
+                        send_supplier=send_supplier,
+                        blocklist=pii_blocklist if is_cloud else None,
                     )
-                    stage2_schema = build_stage2_schema(valid_konten)
-                    few_shot = select_few_shot_examples(confirmed_examples, chunk, max_examples=8)
                     user_prompt = format_items_prompt(
                         chunk,
                         "Bitte analysiere folgende schwierige Rechnungspositionen (DE/IT):",
                         few_shot_block=few_shot,
+                        is_er=is_er,
+                        strict_cloud=is_cloud,
+                        send_supplier=send_supplier,
+                        blocklist=pii_blocklist if is_cloud else None,
                     )
-                    async with sem:
-                        try:
-                            response_obj = await active_provider.chat_json(
-                                system_prompt=sys_prompt_s2,
-                                user_prompt=user_prompt,
-                                json_schema=stage2_schema,
-                                model=stage2_model,
-                                temperature=0.1,
-                            )
-                        except LLMProviderError as e:
-                            logger.error("Lokaler KI-Fehler (Stufe 2 Batch %d/%d): %s", idx + 1, len(chunks_s2), e)
-                            continue
 
+                    response_obj = None
+                    used_model = ""
+                    t0_s2 = time.perf_counter()
+                    while active_wf_idx < len(available_s2):
+                        candidate_model = available_s2[active_wf_idx]
+                        async with sem:
+                            try:
+                                response_obj = await call_chat_json(
+                                    active_provider,
+                                    system_prompt=sys_prompt_s2,
+                                    user_prompt=user_prompt,
+                                    json_schema=stage2_schema,
+                                    model=candidate_model,
+                                    temperature=0.1,
+                                    max_output_tokens=max_out_s2,
+                                    raise_on_quota_fast=is_cloud,
+                                )
+                                used_model = candidate_model
+                                break
+                            except QuotaOrLimitError as e:
+                                next_idx = active_wf_idx + 1
+                                if next_idx < len(available_s2):
+                                    logger.warning(
+                                        "[Wasserfall] %s erschöpft/nicht verfügbar (HTTP %d) -> wechsle zu %s",
+                                        candidate_model,
+                                        e.status_code,
+                                        available_s2[next_idx],
+                                    )
+                                    active_wf_idx = next_idx
+                                    continue
+                                logger.error(
+                                    "[Wasserfall] Alle Stufe-2-Modelle sind erschöpft/nicht verfügbar: %s", e
+                                )
+                                exhausted_all = True
+                                break
+                            except LLMProviderError as e:
+                                logger.error(
+                                    "KI-Fehler (Stufe 2 Batch %d/%d, %s): %s",
+                                    idx + 1,
+                                    len(chunks_s2),
+                                    candidate_model,
+                                    e,
+                                )
+                                break
+                    dt_s2 = time.perf_counter() - t0_s2
+
+                    if response_obj is not None and used_model:
+                        if used_model not in s2_used_models:
+                            s2_used_models.append(used_model)
                         solved = 0
                         for entry in _extract_items_list(response_obj):
                             local_id = str(entry.get("id", "")).strip()
@@ -656,22 +988,25 @@ async def async_classify_items_with_ai(
                             if not (0 <= local_idx < len(chunk)):
                                 continue
                             raw_konto = str(entry.get("konto", "")).strip()
-                            normalized_konto = _normalize_konto_against_valid(raw_konto, valid_konten)
+                            normalized_konto = _normalize_konto_against_valid(raw_konto, valid_konten_s1)
                             if not normalized_konto:
                                 if raw_konto and raw_konto != "???":
-                                    logger.warning("Stufe 2: ungültiges Konto '%s' verworfen.", raw_konto)
+                                    logger.warning("Stufe 2 (%s): ungültiges Konto '%s' verworfen.", used_model, raw_konto)
                                 continue
                             global_id = chunk[local_idx]["id"]
                             results[global_id] = normalized_konto
                             meta_by_id[global_id] = {
-                                "model_name": stage2_model,
+                                "model_name": used_model,
                                 "confidence": None,
                             }
                             solved += 1
+                            s2_solved_count += 1
                         logger.info(
-                            "<- Stufe 2 Batch %d/%d fertig: %d/%d zugeordnet.",
+                            "<- Stufe 2 Batch %d/%d fertig (%.1fs, %s): %d/%d zugeordnet.",
                             idx + 1,
                             len(chunks_s2),
+                            dt_s2,
+                            used_model,
                             solved,
                             len(chunk),
                         )
@@ -705,10 +1040,16 @@ async def async_classify_items_with_ai(
                 )
         if new_db_entries:
             saved = db.upsert_cache_batch(client_name, new_db_entries)
+            s2_summary = f" / {', '.join(s2_used_models)}" if s2_used_models else ""
+            audit_details = (
+                f"{saved} neue Vorschläge ({'ER' if is_er else 'AR'}) – "
+                f"Stufe 1: {s1_solved_count} ({stage1_model})"
+                + (f", Stufe 2: {s2_solved_count}{s2_summary}" if use_two_stage else "")
+                + f" [{settings['provider_id']}]"
+            )
             db.log_audit(
                 action="ai_classification_saved",
-                details=f"{saved} neue Vorschläge ({'ER' if is_er else 'AR'}) mit {stage1_model}"
-                + (f" / {stage2_model}" if use_two_stage else ""),
+                details=audit_details,
                 client_name=client_name,
             )
             logger.info("SQLite-Cache aktualisiert (%d neue KI-Vorschläge).", saved)

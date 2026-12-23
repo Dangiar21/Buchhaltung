@@ -8,6 +8,7 @@ from src.core.text_utils import safe_float
 
 _INTERNAL_COLS = (
     "_is_ai",
+    "_is_aux",
     "_rechnung_kontext",
     "TipoDocumento",
     "Ritenuta_Prozent",
@@ -153,10 +154,9 @@ def _build_due_dates_df(positions: List[dict]) -> pd.DataFrame:
 
     rows = []
     for inv in invoices.values():
-        xml_brutto = None
         brutto = round(inv["Brutto (EUR)"], 2)
         rit = round(inv["Ritenuta (EUR)"], 2)
-        inv["Brutto (EUR)"] = brutto if xml_brutto is None else xml_brutto
+        inv["Brutto (EUR)"] = brutto
         inv["Ritenuta (EUR)"] = rit
         inv["Zahlbetrag (EUR)"] = round(inv["Brutto (EUR)"] - rit, 2)
         rows.append(inv)
@@ -236,9 +236,9 @@ def write_invoices_excel(
 
         for sheet_name, df_sheet in sheets_to_style:
             ws = writer.sheets[sheet_name]
-            einzel_col, gesamt_col = _get_price_cols(df_sheet.columns)
+            price_cols = [c for c in df_sheet.columns if str(c).startswith(("Einzelpreis", "Gesamtpreis"))]
             euro_names = tuple(
-                c for c in (einzel_col, gesamt_col, "Ritenuta_EUR", "Summendifferenz_EUR") if c
+                [*price_cols, *[c for c in ("Ritenuta_EUR", "Summendifferenz_EUR") if c in df_sheet.columns]]
             )
             col_indices = _autosize_and_format_sheet(ws, euro_cols=euro_names, pct_cols=("MwSt (%)",))
             conto_col = col_indices.get("Unterkonto")

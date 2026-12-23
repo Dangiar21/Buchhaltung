@@ -3,10 +3,10 @@ import datetime
 import logging
 import os
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
-from sqlalchemy import create_engine, event, func, inspect, text
+from sqlalchemy import create_engine, event, func, inspect
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -24,7 +24,7 @@ from src.db.models import (
 
 logger = logging.getLogger(__name__)
 
-CURRENT_ALEMBIC_HEAD = "0003_cache_matching_metadata"
+CURRENT_ALEMBIC_HEAD = "0004_rules_direction_vehicle"
 
 DEFAULT_BPOINT_IVA_MAPPINGS: List[Tuple[str, str, str, str]] = [
     ("22.00", "", "22", "IVA ordinaria 22%"),
@@ -86,26 +86,43 @@ def _parse_legacy_targa_excel(file_path: str) -> Dict[str, str]:
     return vehicles
 
 
-def _priority_for_rule(is_client: bool, lieferant: str, suchbegriff: str, natura_code: str) -> int:
+def _normalize_richtung(richtung: str) -> str:
+    r = str(richtung or "BEIDE").strip().upper()
+    if r in ("ER", "EINGANG", "PASSIVA"):
+        return "ER"
+    if r in ("AR", "AUSGANG", "ATTIVA"):
+        return "AR"
+    return "BEIDE"
+
+
+def _priority_for_rule(
+    is_client: bool,
+    lieferant: str,
+    suchbegriff: str,
+    natura_code: str,
+    richtung: str = "BEIDE",
+    fahrzeugtyp: str = "",
+) -> int:
     has_lief = bool(lieferant.strip())
     has_stich = bool(suchbegriff.strip())
     has_nat = bool(natura_code.strip())
-    if is_client:
-        if has_lief and has_stich:
-            return 10
-        if has_nat:
-            return 20
-        if has_lief:
-            return 30
-        return 40
+    base = 0 if is_client else 40
+    if has_lief and has_stich:
+        tier = 10
+    elif has_nat:
+        tier = 20
+    elif has_lief:
+        tier = 30
     else:
-        if has_lief and has_stich:
-            return 50
-        if has_nat:
-            return 60
-        if has_stich:
-            return 70
-        return 80
+        tier = 40
+    # Konsistente Priorisierung bei Kunde & Global:
+    # Exaktes ER/AR bzw. Fahrzeugtyp zieht innerhalb der jeweiligen Klasse nach vorne.
+    spec_bonus = 0
+    if _normalize_richtung(richtung) != "BEIDE":
+        spec_bonus -= 1
+    if str(fahrzeugtyp or "").strip():
+        spec_bonus -= 2
+    return base + tier + spec_bonus
 
 
 class DatabaseService:
@@ -149,9 +166,6 @@ class DatabaseService:
     def close(self) -> None:
         if self.engine is not None:
             self.engine.dispose()
-
-    def dispose(self) -> None:
-        self.close()
 
     def reinit(self) -> None:
         self.close()
@@ -219,6 +233,14 @@ class DatabaseService:
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cache_kunde_vat_art ON cache_konten (kunde_id, supplier_vat, artikelcode)"
             )
+
+            # Bestehende kontenregeln ggf. um richtung & fahrzeugtyp erweitern (0004)
+            cur.execute("PRAGMA table_info(kontenregeln)")
+            rule_cols = {row[1] for row in cur.fetchall()}
+            if "richtung" not in rule_cols:
+                cur.execute("ALTER TABLE kontenregeln ADD COLUMN richtung VARCHAR(10) NOT NULL DEFAULT 'BEIDE'")
+            if "fahrzeugtyp" not in rule_cols:
+                cur.execute("ALTER TABLE kontenregeln ADD COLUMN fahrzeugtyp VARCHAR(64) NOT NULL DEFAULT ''")
 
             # alembic_version auf aktuelle Revision setzen/aktualisieren
             cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='alembic_version'")
@@ -422,11 +444,6 @@ class DatabaseService:
             if not kunde:
                 return None
             return self._client_to_dict(kunde)
-
-    def get_client_by_id(self, kunde_id: int) -> Optional[dict]:
-        with self.session_scope() as session:
-            kunde = session.query(Kunde).filter_by(id=kunde_id).first()
-            return self._client_to_dict(kunde) if kunde else None
 
     @staticmethod
     def _client_to_dict(kunde: Kunde) -> dict:
@@ -675,6 +692,8 @@ class DatabaseService:
                     "lieferant": r.lieferant or "",
                     "suchbegriff": r.suchbegriff or "",
                     "natura_code": r.natura_code or "",
+                    "richtung": _normalize_richtung(getattr(r, "richtung", "BEIDE")),
+                    "fahrzeugtyp": (getattr(r, "fahrzeugtyp", "") or "").strip().upper(),
                     "konto": r.konto_code,
                     "konto_code": r.konto_code,
                     "prioritaet": r.prioritaet,
@@ -709,26 +728,84 @@ class DatabaseService:
                 session.query(KontenRegel).filter(KontenRegel.kunde_id == kid).delete(synchronize_session=False)
 
             inserted = 0
+            seen_sigs = set()
             for r in rules_list:
                 lief = str(r.get("lieferant", "") or "").strip().lower()
                 stich = str(r.get("suchbegriff", "") or "").strip().lower()
                 natura = str(r.get("natura_code", r.get("natura", "")) or "").strip().upper()
+                richtung = _normalize_richtung(r.get("richtung", "BEIDE"))
+                fzg = str(r.get("fahrzeugtyp", "") or "").strip().upper()
                 code = strip_konto_display_name(r.get("konto_code", r.get("konto", "")))
                 if not code or (not lief and not stich and not natura):
                     continue
-                prio = int(r.get("prioritaet") or _priority_for_rule(is_client, lief, stich, natura))
+                sig = (lief, stich, natura, richtung, fzg)
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                prio = int(r.get("prioritaet") or _priority_for_rule(is_client, lief, stich, natura, richtung, fzg))
                 session.add(
                     KontenRegel(
                         kunde_id=kid,
                         lieferant=lief,
                         suchbegriff=stich,
                         natura_code=natura,
+                        richtung=richtung,
+                        fahrzeugtyp=fzg,
                         konto_code=code,
                         prioritaet=prio,
                     )
                 )
                 inserted += 1
             return inserted
+
+    def append_rules(self, client_name: Optional[str], rules_list: List[dict]) -> Tuple[int, int]:
+        """Fügt neue Regeln hinzu und überspringt Dubletten. Gibt (hinzugefügt, übersprungen) zurück."""
+        added = 0
+        skipped = 0
+        with self.session_scope() as session:
+            is_client = client_name is not None
+            kid = self._get_or_create_client_id(session, client_name) if is_client else None
+            q = session.query(KontenRegel)
+            q = q.filter(KontenRegel.kunde_id.is_(None)) if kid is None else q.filter(KontenRegel.kunde_id == kid)
+            existing_sigs = {
+                (
+                    (row.lieferant or "").strip().lower(),
+                    (row.suchbegriff or "").strip().lower(),
+                    (row.natura_code or "").strip().upper(),
+                    _normalize_richtung(getattr(row, "richtung", "BEIDE")),
+                    (getattr(row, "fahrzeugtyp", "") or "").strip().upper(),
+                )
+                for row in q.all()
+            }
+            for r in rules_list:
+                lief = str(r.get("lieferant", "") or "").strip().lower()
+                stich = str(r.get("suchbegriff", "") or "").strip().lower()
+                natura = str(r.get("natura_code", r.get("natura", "")) or "").strip().upper()
+                richtung = _normalize_richtung(r.get("richtung", "BEIDE"))
+                fzg = str(r.get("fahrzeugtyp", "") or "").strip().upper()
+                code = strip_konto_display_name(r.get("konto_code", r.get("konto", "")))
+                if not code or (not lief and not stich and not natura):
+                    skipped += 1
+                    continue
+                sig = (lief, stich, natura, richtung, fzg)
+                if sig in existing_sigs:
+                    skipped += 1
+                    continue
+                existing_sigs.add(sig)
+                session.add(
+                    KontenRegel(
+                        kunde_id=kid,
+                        lieferant=lief,
+                        suchbegriff=stich,
+                        natura_code=natura,
+                        richtung=richtung,
+                        fahrzeugtyp=fzg,
+                        konto_code=code,
+                        prioritaet=_priority_for_rule(is_client, lief, stich, natura, richtung, fzg),
+                    )
+                )
+                added += 1
+        return added, skipped
 
     def add_rule(
         self,
@@ -737,27 +814,102 @@ class DatabaseService:
         suchbegriff: str = "",
         natura_code: str = "",
         client_name: Optional[str] = None,
+        richtung: str = "BEIDE",
+        fahrzeugtyp: str = "",
+        skip_duplicates: bool = True,
     ) -> Optional[int]:
         lief = lieferant.strip().lower()
         stich = suchbegriff.strip().lower()
         natura = natura_code.strip().upper()
+        richtung_n = _normalize_richtung(richtung)
+        fzg = str(fahrzeugtyp or "").strip().upper()
         code = strip_konto_display_name(konto_code)
         if not code or (not lief and not stich and not natura):
             return None
         with self.session_scope() as session:
             is_client = client_name is not None
             kid = self._get_or_create_client_id(session, client_name) if is_client else None
+            if skip_duplicates:
+                q = session.query(KontenRegel)
+                q = q.filter(KontenRegel.kunde_id.is_(None)) if kid is None else q.filter(KontenRegel.kunde_id == kid)
+                existing = (
+                    q.filter(
+                        KontenRegel.lieferant == lief,
+                        KontenRegel.suchbegriff == stich,
+                        KontenRegel.natura_code == natura,
+                        KontenRegel.richtung == richtung_n,
+                        KontenRegel.fahrzeugtyp == fzg,
+                    ).first()
+                )
+                if existing:
+                    return existing.id
             regel = KontenRegel(
                 kunde_id=kid,
                 lieferant=lief,
                 suchbegriff=stich,
                 natura_code=natura,
+                richtung=richtung_n,
+                fahrzeugtyp=fzg,
                 konto_code=code,
-                prioritaet=_priority_for_rule(is_client, lief, stich, natura),
+                prioritaet=_priority_for_rule(is_client, lief, stich, natura, richtung_n, fzg),
             )
             session.add(regel)
             session.flush()
             return regel.id
+
+    def update_rule(
+        self,
+        rule_id: int,
+        konto_code: str,
+        lieferant: str = "",
+        suchbegriff: str = "",
+        natura_code: str = "",
+        richtung: str = "BEIDE",
+        fahrzeugtyp: str = "",
+    ) -> bool:
+        lief = lieferant.strip().lower()
+        stich = suchbegriff.strip().lower()
+        natura = natura_code.strip().upper()
+        richtung_n = _normalize_richtung(richtung)
+        fzg = str(fahrzeugtyp or "").strip().upper()
+        code = strip_konto_display_name(konto_code)
+        if not code or (not lief and not stich and not natura):
+            return False
+        with self.session_scope() as session:
+            regel = session.query(KontenRegel).filter_by(id=int(rule_id)).first()
+            if not regel:
+                return False
+            is_client = regel.kunde_id is not None
+            regel.lieferant = lief
+            regel.suchbegriff = stich
+            regel.natura_code = natura
+            regel.richtung = richtung_n
+            regel.fahrzeugtyp = fzg
+            regel.konto_code = code
+            regel.prioritaet = _priority_for_rule(is_client, lief, stich, natura, richtung_n, fzg)
+            return True
+
+    def seed_starter_rules(
+        self,
+        client_name: Optional[str] = None,
+        valid_er_konten: Optional[List[str]] = None,
+        valid_ar_konten: Optional[List[str]] = None,
+    ) -> Tuple[int, int]:
+        """Lädt das kuratierte Südtiroler Starter-Regelset mit Dubletten- & optionalem Kontenplan-Schutz."""
+        from src.core.rules_engine import STARTER_RULES
+
+        filtered: List[dict] = []
+        er_set = {k.replace(" ", "").upper() for k in (valid_er_konten or [])}
+        ar_set = {k.replace(" ", "").upper() for k in (valid_ar_konten or [])}
+        for r in STARTER_RULES:
+            code_compact = strip_konto_display_name(r["konto_code"]).replace(" ", "").upper()
+            richt = _normalize_richtung(r.get("richtung", "BEIDE"))
+            if richt == "ER" and er_set and code_compact not in er_set:
+                continue
+            if richt == "AR" and ar_set and code_compact not in ar_set:
+                continue
+            filtered.append(r)
+        return self.append_rules(client_name, filtered)
 
     def delete_rule(self, rule_id: int) -> bool:
         with self.session_scope() as session:
@@ -1049,18 +1201,27 @@ class DatabaseService:
     # AUTO-REGELVORSCHLÄGE & FEW-SHOT BEISPIELE
     # ------------------------------------------------------------------
     def get_rule_suggestions(self, client_name: str, min_confirmations: int = 3) -> List[dict]:
-        """Schlägt feste Lieferantenregeln vor, wenn ein Lieferant >= N× bestätigt dasselbe Konto hat."""
+        """Schlägt feste Lieferantenregeln (nur ER!) vor, wenn ein Lieferant >= N× bestätigt dasselbe Konto hat.
+
+        AR-Einträge werden bewusst ausgeschlossen, da dort der eigene Mandant im Feld 'supplier' steht.
+        """
         if not client_name:
             return []
         entries = self.get_cache_entries(client_name)
         existing_lief = {
             r["lieferant"].strip().lower()
             for r in self.list_rules(client_name)
-            if r["lieferant"] and not r["suchbegriff"] and not r["natura_code"]
+            if r["lieferant"]
+            and not r["suchbegriff"]
+            and not r["natura_code"]
+            and _normalize_richtung(r.get("richtung", "BEIDE")) in ("ER", "BEIDE")
         }
         grouped: Dict[str, List[str]] = {}
         for e in entries:
             if not e.get("confirmed"):
+                continue
+            ctx_parts = {p.strip().upper() for p in str(e.get("context", "") or "").split("|") if p.strip()}
+            if "AR" in ctx_parts:
                 continue
             sup = str(e.get("supplier", "") or "").strip()
             code = strip_konto_display_name(e.get("konto_code", ""))
@@ -1078,6 +1239,7 @@ class DatabaseService:
                         "lieferant": sup,
                         "konto_code": codes[0],
                         "count": len(codes),
+                        "richtung": "ER",
                     }
                 )
         return suggestions
@@ -1143,7 +1305,3 @@ class DatabaseService:
                 }
                 for log_row, kunde_name in rows
             ]
-
-
-def create_database_service(db_path: str, auto_migrate: bool = True) -> DatabaseService:
-    return DatabaseService(db_path=db_path, auto_migrate=auto_migrate)

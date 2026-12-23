@@ -1,5 +1,4 @@
 import logging
-import queue
 import sys
 
 
@@ -19,6 +18,8 @@ class QueueLogHandler(logging.Handler):
 
 
 class StreamToLogger:
+    encoding = "utf-8"
+
     def __init__(self, logger_obj, level):
         self.logger = logger_obj
         self.level = level
@@ -29,6 +30,9 @@ class StreamToLogger:
 
     def flush(self):
         pass
+
+    def isatty(self) -> bool:
+        return False
 
 
 def setup_logger(log_queue, log_file: str = "app.log"):

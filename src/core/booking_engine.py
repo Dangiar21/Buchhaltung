@@ -81,6 +81,39 @@ def find_fuzzy_cache_match(
     )
 
 
+def _assign_account_checked(
+    item: dict,
+    rules_dict: dict,
+    valid_er_konten: Optional[set] = None,
+    valid_ar_konten: Optional[set] = None,
+) -> tuple[str, bool]:
+    is_er = item.get("Aktiv/Passiv", "Passiva") != "Attiva"
+    fahrzeugtyp = str(item.get("Fahrzeugtyp", "") or "").strip()
+    conto, is_pending = rules_engine.assign_account(
+        item["Desc_Norm"],
+        item["Beschreibung"],
+        item["Lieferant"],
+        item["Liefer ID"],
+        item["Kunden ID"],
+        rules_dict,
+        natura=item.get("Natura", ""),
+        is_er=is_er,
+        fahrzeugtyp=fahrzeugtyp,
+    )
+    if conto != "???":
+        allowed = valid_er_konten if is_er else valid_ar_konten
+        if allowed:
+            compact = strip_konto_display_name(conto).replace(" ", "").upper()
+            if compact not in allowed:
+                logger.warning(
+                    "Regel-Konto '%s' existiert nicht im %s-Kontenplan des Mandanten – Treffer verworfen (Fallback auf Cache/KI).",
+                    conto,
+                    "ER" if is_er else "AR",
+                )
+                return "???", False
+    return conto, is_pending
+
+
 def parse_xml_to_list(
     xml_path: str,
     targa_dict: dict,
@@ -91,6 +124,8 @@ def parse_xml_to_list(
     client_vat_id: str = "",
     db_konten_cache: Optional[dict] = None,
     cache_index: Optional[SupplierCacheIndex] = None,
+    valid_er_konten: Optional[set] = None,
+    valid_ar_konten: Optional[set] = None,
 ) -> List[dict]:
     cache_lookup = normalize_cache_lookup(db_konten_cache)
     active_index = cache_index or SupplierCacheIndex(cache_lookup)
@@ -125,14 +160,11 @@ def parse_xml_to_list(
     main_is_pending = True
     if invoice_main_item:
         main_clean = clean_description_for_dedup(invoice_main_item.get("Beschreibung", ""))
-        m_conto, m_pending = rules_engine.assign_account(
-            invoice_main_item["Desc_Norm"],
-            invoice_main_item["Beschreibung"],
-            invoice_main_item["Lieferant"],
-            invoice_main_item["Liefer ID"],
-            invoice_main_item["Kunden ID"],
+        m_conto, m_pending = _assign_account_checked(
+            invoice_main_item,
             rules_dict,
-            natura=invoice_main_item.get("Natura", ""),
+            valid_er_konten=valid_er_konten,
+            valid_ar_konten=valid_ar_konten,
         )
         if m_conto != "???":
             main_conto = m_conto
@@ -178,15 +210,12 @@ def parse_xml_to_list(
         if fahrzeugtyp and fahrzeugtyp.upper() != "UNBEKANNT":
             rechnung_kontext = f"{rechnung_kontext} | {fahrzeugtyp}" if rechnung_kontext else fahrzeugtyp
 
-        # 1. Priorität: Regeln (inkl. Natura)
-        conto, is_pending = rules_engine.assign_account(
-            item["Desc_Norm"],
-            item["Beschreibung"],
-            item["Lieferant"],
-            item["Liefer ID"],
-            item["Kunden ID"],
+        # 1. Priorität: Regeln (inkl. Natura, ER/AR, Fahrzeugtyp & Kontenplan-Check)
+        conto, is_pending = _assign_account_checked(
+            item,
             rules_dict,
-            natura=item.get("Natura", ""),
+            valid_er_konten=valid_er_konten,
+            valid_ar_konten=valid_ar_konten,
         )
 
         # 2. Priorität: SQLite-Cache (Artikelcode, P.IVA/Name, bestätigtes Fuzzy) oder Vererbung von Hauptleistung
@@ -210,7 +239,7 @@ def parse_xml_to_list(
                     conto = main_conto
                     is_pending = main_is_pending
                     if ctx_u:
-                        cache_lookup[k_ctx] = {"value": main_conto, "confirmed": False}
+                        cache_lookup[k_ctx] = {"value": main_conto, "confirmed": not main_is_pending}
                         active_index.add(
                             sup_u,
                             clean_u,
@@ -269,6 +298,7 @@ def parse_xml_to_list(
                 "Unterkonto": conto,
                 "Hauptkonto": "",
                 "is_pending": is_pending,
+                "_is_aux": is_aux,
                 "_rechnung_kontext": rechnung_kontext,
                 "CdC": item["CdC"],
                 "Kennzeichen": item["Kennzeichen"],
@@ -294,7 +324,7 @@ def parse_xml_to_list(
 
     if main_conto != "???":
         for pos in rechnungspositionen:
-            if pos["Unterkonto"] == "???" and pos.get("_rechnung_kontext"):
+            if pos["Unterkonto"] == "???" and pos.get("_is_aux") and pos.get("_rechnung_kontext"):
                 pos["Unterkonto"] = main_conto
                 pos["is_pending"] = main_is_pending
 
@@ -374,6 +404,16 @@ def run_conversion(
         processed_records: List[dict] = []
         duplicate_count = 0
 
+        valid_er_konten: Optional[set] = None
+        valid_ar_konten: Optional[set] = None
+        if nutzerdaten_dir:
+            er_codes = booking_ai.extract_valid_konten(booking_ai.read_kontenplan_text(nutzerdaten_dir, is_er=True))
+            ar_codes = booking_ai.extract_valid_konten(booking_ai.read_kontenplan_text(nutzerdaten_dir, is_er=False))
+            if er_codes:
+                valid_er_konten = {c.replace(" ", "").upper() for c in er_codes}
+            if ar_codes:
+                valid_ar_konten = {c.replace(" ", "").upper() for c in ar_codes}
+
         xml_files_to_process, temp_dirs = collect_invoice_files(paths)
         total_files = len(xml_files_to_process)
 
@@ -407,6 +447,8 @@ def run_conversion(
                 client_vat_id,
                 db_konten_cache,
                 cache_index=cache_index,
+                valid_er_konten=valid_er_konten,
+                valid_ar_konten=valid_ar_konten,
             )
 
             if items:
@@ -489,10 +531,20 @@ def run_conversion(
                 if not matched_key:
                     matched_key = (liefer_id, desc_norm, kunden_id, rechnung_kontext, natura)
                     item_id = f"er_{len(unique_unknowns_er)}" if is_er else f"ar_{len(unique_unknowns_ar)}"
-                    item_data = booking_ai.sanitize_item_for_llm(pos)
+                    item_data = booking_ai.sanitize_item_for_llm(pos, is_er=is_er)
                     item_data["id"] = item_id
                     item_data["Desc_Norm"] = desc_norm
+                    item_data["_cache_supplier"] = str(pos.get("Lieferant", "") or "").strip()
                     item_data["_supplier_vat"] = normalize_vat(liefer_id)
+                    redact_terms = [
+                        str(pos.get(k)).strip()
+                        for k in ("Kunde", "Liefer ID", "Kunden ID", "Kennzeichen", "Zahlungs_IBAN", "Rechnungsnummer")
+                        if pos.get(k) and str(pos.get(k)).strip()
+                    ]
+                    if not is_er and pos.get("Lieferant"):
+                        redact_terms.append(str(pos.get("Lieferant")).strip())
+                    if redact_terms:
+                        item_data["_redact_terms"] = redact_terms
                     if rechnung_kontext:
                         item_data["Rechnung_Kontext"] = rechnung_kontext
                     target_dict[matched_key] = {"item": item_data, "indices": []}
@@ -509,7 +561,7 @@ def run_conversion(
                 items_to_send = [u["item"] for u in unknown_dict.values()]
                 total_dups = sum(len(u["indices"]) for u in unknown_dict.values())
                 logger.info(
-                    "Klassifiziere %d %s-Artikel lokal (dedupliziert von %d Positionen)...",
+                    "Klassifiziere %d %s-Artikel per KI (dedupliziert von %d Positionen)...",
                     len(items_to_send),
                     label,
                     total_dups,
@@ -534,16 +586,25 @@ def run_conversion(
                             alle_positionen[original_i]["Unterkonto"] = ai_results[uid]
                             alle_positionen[original_i]["_is_ai"] = True
 
-            # Post-AI: Nebenpositionen erben Konto der Hauptposition
+            # Post-AI: Nebenpositionen erben Konto der Hauptposition derselben Rechnung
             for pos in alle_positionen:
-                if pos.get("Unterkonto") == "???":
+                if pos.get("Unterkonto") == "???" and pos.get("_is_aux"):
                     ctx = pos.get("_rechnung_kontext", "")
+                    ctx_base = ctx.split(" | ", 1)[0] if ctx else ""
                     rechnungs_nr = pos.get("Rechnungsnummer", "")
-                    if ctx and rechnungs_nr:
+                    dateiname = pos.get("Dateiname", "")
+                    liefer_id = pos.get("Liefer ID", "")
+                    if ctx_base and rechnungs_nr:
                         for other in alle_positionen:
-                            if other.get("Rechnungsnummer") == rechnungs_nr and other.get("Unterkonto") != "???":
+                            if (
+                                other.get("Dateiname") == dateiname
+                                and other.get("Rechnungsnummer") == rechnungs_nr
+                                and other.get("Liefer ID") == liefer_id
+                                and other.get("Unterkonto") != "???"
+                                and not other.get("_is_aux")
+                            ):
                                 clean_other = clean_description_for_dedup(other.get("Beschreibung", ""))
-                                if clean_other == ctx or not is_generic_auxiliary(clean_other):
+                                if clean_other == ctx_base:
                                     pos["Unterkonto"] = other["Unterkonto"]
                                     pos["_is_ai"] = True
                                     break
