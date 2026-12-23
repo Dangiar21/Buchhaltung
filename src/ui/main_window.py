@@ -218,7 +218,7 @@ class BuchhaltungApp(QMainWindow):
         self.sidebar_btn_5.clicked.connect(self.show_cache_editor)
         self.sidebar_layout.addWidget(self.sidebar_btn_5)
 
-        self.sidebar_btn_rules = QPushButton("  Regeln & B.Point")
+        self.sidebar_btn_rules = QPushButton("  Regeln")
         self.sidebar_btn_rules.setObjectName("SidebarBtn")
         self.sidebar_btn_rules.setIcon(qta.icon("fa5s.sliders-h", color="#64748b"))
         self.sidebar_btn_rules.clicked.connect(self.show_rules_vehicles)

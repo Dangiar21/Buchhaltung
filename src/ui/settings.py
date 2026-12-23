@@ -194,13 +194,13 @@ class SettingsFrame(QWidget):
         rules_layout.setContentsMargins(20, 18, 20, 18)
         rules_layout.setSpacing(10)
 
-        lbl_rules_head = QLabel("Regeln, Fahrzeuge & B.Point")
+        lbl_rules_head = QLabel("Regeln")
         lbl_rules_head.setFont(ui_font(12, bold=True))
         rules_layout.addWidget(lbl_rules_head)
 
         lbl_rules_desc = QLabel(
             "Kontenregeln (inkl. sicherem Excel-Import mit Hinzufügen/Ersetzen), Fahrzeuge (Targa) "
-            "und B.Point MwSt-Codes werden zentral in der Ansicht 'Regeln & B.Point' verwaltet."
+            "und B.Point MwSt-Codes werden zentral in der Ansicht 'Regeln' verwaltet."
         )
         lbl_rules_desc.setWordWrap(True)
         lbl_rules_desc.setStyleSheet("color: #64748b;")
@@ -211,7 +211,7 @@ class SettingsFrame(QWidget):
         rules_layout.addWidget(self.lbl_db_counts)
 
         rules_btn_row = QHBoxLayout()
-        self.btn_open_rules_editor = QPushButton(" Regeln, Fahrzeuge & B.Point öffnen")
+        self.btn_open_rules_editor = QPushButton(" Regeln öffnen")
         self.btn_open_rules_editor.setIcon(qta.icon("fa5s.sliders-h", color="#ffffff"))
         self.btn_open_rules_editor.setObjectName("PrimaryBtn")
         self.btn_open_rules_editor.clicked.connect(

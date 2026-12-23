@@ -245,7 +245,7 @@ class RulesVehiclesFrame(QWidget):
         self.main_layout.setContentsMargins(30, 25, 30, 25)
         self.main_layout.setSpacing(14)
 
-        title = QLabel("Regeln, Fahrzeuge & B.Point")
+        title = QLabel("Regeln")
         title.setFont(ui_font(22, bold=True))
         self.main_layout.addWidget(title)
 
@@ -285,12 +285,15 @@ class RulesVehiclesFrame(QWidget):
         layout.setContentsMargins(15, 15, 15, 15)
         layout.setSpacing(10)
 
-        # Toolbar: Geltungsbereich, Starter-Set, Excel Import/Export, Bearbeiten/Löschen
+        # Toolbar: Bereich, Starter-Set, Excel Import/Export, Bearbeiten/Löschen
         toolbar = QHBoxLayout()
-        toolbar.addWidget(QLabel("<b>Geltungsbereich:</b>"))
+        toolbar.setSpacing(6)
+        toolbar.addWidget(QLabel("<b>Bereich:</b>"))
         self.scope_combo = QComboBox()
-        self.scope_combo.addItem("Globale Regeln (alle Kunden)", "global")
-        self.scope_combo.addItem("Aktiver Kunde", "client")
+        self.scope_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.scope_combo.setMinimumWidth(95)
+        self.scope_combo.addItem("Global", "global")
+        self.scope_combo.addItem("Kunde", "client")
         self.scope_combo.currentIndexChanged.connect(self.refresh_rules)
         toolbar.addWidget(self.scope_combo)
 
@@ -299,20 +302,23 @@ class RulesVehiclesFrame(QWidget):
         toolbar.addWidget(self.lbl_rules_scope_info)
         toolbar.addStretch()
 
-        self.btn_starter_rules = QPushButton("Starter-Regeln laden")
+        self.btn_starter_rules = QPushButton("Starter-Set")
         self.btn_starter_rules.setToolTip("Lädt kuratierte Südtiroler Standardregeln (ER/AR, Natura, PKW/LKW) ohne Dubletten.")
         self.btn_starter_rules.clicked.connect(self.load_starter_rules)
         toolbar.addWidget(self.btn_starter_rules)
 
-        self.btn_rules_import = QPushButton("Excel-Import")
+        self.btn_rules_import = QPushButton("Import")
+        self.btn_rules_import.setToolTip("Regeln aus Excel importieren (Hinzufügen oder Ersetzen)")
         self.btn_rules_import.clicked.connect(self.import_rules_excel)
         toolbar.addWidget(self.btn_rules_import)
 
-        self.btn_rules_export = QPushButton("Excel-Export")
+        self.btn_rules_export = QPushButton("Export")
+        self.btn_rules_export.setToolTip("Regeln nach Excel exportieren")
         self.btn_rules_export.clicked.connect(self.export_rules_excel)
         toolbar.addWidget(self.btn_rules_export)
 
-        self.btn_edit_rule = QPushButton("Bearbeiten...")
+        self.btn_edit_rule = QPushButton("Bearbeiten")
+        self.btn_edit_rule.setToolTip("Ausgewählte Regel bearbeiten")
         self.btn_edit_rule.clicked.connect(self.edit_selected_rule)
         toolbar.addWidget(self.btn_edit_rule)
 
@@ -440,7 +446,11 @@ class RulesVehiclesFrame(QWidget):
 
     def refresh_rules(self):
         client = self._active_client()
-        self.scope_combo.setItemText(1, f"Aktiver Kunde ({client})" if client else "Aktiver Kunde (keiner gewählt)")
+        self.scope_combo.setItemText(0, "Global")
+        self.scope_combo.setItemText(1, "Kunde")
+        self.scope_combo.setToolTip(
+            f"Global = alle Kunden · Kunde = {client}" if client else "Global = alle Kunden · Kunde = keiner gewählt"
+        )
 
         is_client_scope = self.scope_combo.currentData() == "client"
         if is_client_scope and not client:
@@ -480,7 +490,10 @@ class RulesVehiclesFrame(QWidget):
                     continue
             filtered.append(r)
 
-        self.lbl_rules_scope_info.setText(f"{len(filtered)} von {len(self._all_scope_rules)} Regeln")
+        if len(filtered) == len(self._all_scope_rules):
+            self.lbl_rules_scope_info.setText(f"{len(filtered)} Regeln")
+        else:
+            self.lbl_rules_scope_info.setText(f"{len(filtered)} / {len(self._all_scope_rules)}")
         self.rules_table.setSortingEnabled(False)
         self.rules_table.setRowCount(len(filtered))
         for row, r in enumerate(filtered):
