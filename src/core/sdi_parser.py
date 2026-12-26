@@ -100,6 +100,40 @@ def parse_sdi_xml(
         root = it.root
 
         # 1. Lieferant (CedentePrestatore)
+        def _extract_party(party_root) -> dict:
+            out = {
+                "id_paese": "",
+                "piva": "",
+                "cf": "",
+                "denominazione": "",
+                "cognome": "",
+                "nome": "",
+                "indirizzo": "",
+                "civico": "",
+                "cap": "",
+                "comune": "",
+                "provincia": "",
+            }
+            if party_root is None:
+                return out
+            out["id_paese"] = get_text(party_root, ".//DatiAnagrafici//IdFiscaleIVA/IdPaese", "").strip().upper()
+            out["piva"] = normalize_vat(get_text(party_root, ".//DatiAnagrafici//IdFiscaleIVA/IdCodice", ""))
+            out["cf"] = get_text(party_root, ".//DatiAnagrafici//CodiceFiscale", "").strip().upper()
+            anag = party_root.find(".//DatiAnagrafici//Anagrafica")
+            if anag is not None:
+                out["denominazione"] = get_text(anag, "Denominazione", "").strip()
+                out["cognome"] = get_text(anag, "Cognome", "").strip()
+                out["nome"] = get_text(anag, "Nome", "").strip()
+            sede = party_root.find(".//Sede")
+            if sede is not None:
+                out["indirizzo"] = get_text(sede, "Indirizzo", "").strip()
+                out["civico"] = get_text(sede, "NumeroCivico", "").strip()
+                out["cap"] = get_text(sede, "CAP", "").strip()
+                out["comune"] = get_text(sede, "Comune", "").strip()
+                out["provincia"] = get_text(sede, "Provincia", "").strip().upper()
+            return out
+
+        cedente_info = _extract_party(root.find(".//CedentePrestatore"))
         lieferant_node = root.find(".//CedentePrestatore//DatiAnagrafici//Anagrafica")
         lieferant = "Unbekannter Lieferant"
         if lieferant_node is not None:
@@ -155,6 +189,11 @@ def parse_sdi_xml(
                 zahlungs_iban = get_text(det_pag, "IBAN", "").strip().upper().replace(" ", "")
 
         # 3. Kunde (CessionarioCommittente)
+        cessionario_info = _extract_party(root.find(".//CessionarioCommittente"))
+        ref_fatt_node = root.find(".//DatiGenerali/DatiFatturaCollegata")
+        ref_doc_data = get_text(ref_fatt_node, "Data", "").strip() if ref_fatt_node is not None else ""
+        ref_doc_num = get_text(ref_fatt_node, "IdDocumento", "").strip() if ref_fatt_node is not None else ""
+
         kunde_node = root.find(".//CessionarioCommittente//DatiAnagrafici//Anagrafica")
         kunde = "Unbekannter Kunde"
         if kunde_node is not None:
@@ -259,6 +298,10 @@ def parse_sdi_xml(
                 "Summencheck_OK": True,
                 "Summendifferenz_EUR": 0.0,
                 "Dateiname": dateiname,
+                "_bpoint_cedente": cedente_info,
+                "_bpoint_cessionario": cessionario_info,
+                "Ref_Doc_Data": ref_doc_data,
+                "Ref_Doc_Numero": ref_doc_num,
             }
 
         # --- DettaglioLinee ---

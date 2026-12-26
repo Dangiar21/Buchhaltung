@@ -45,10 +45,11 @@ class TestSettingsUI(unittest.TestCase):
 
     def test_settings_frame_ollama_controls_and_save(self):
         sf = SettingsFrame(None, self.config_manager, self.dummy_app)
-        self.assertEqual(sf.tab_widget.count(), 3)
+        self.assertEqual(sf.tab_widget.count(), 4)
         self.assertEqual(sf.tab_widget.tabText(0), "Allgemein")
         self.assertEqual(sf.tab_widget.tabText(1), "KI & Datenschutz")
-        self.assertEqual(sf.tab_widget.tabText(2), "Globale Kontenpläne")
+        self.assertEqual(sf.tab_widget.tabText(2), "B.Point")
+        self.assertEqual(sf.tab_widget.tabText(3), "Globale Kontenpläne")
         self.assertFalse(hasattr(sf, "settings_mode_switch"))
         self.assertFalse(hasattr(sf, "settings_lang"))
         self.assertEqual(sf.ollama_url_edit.text(), "http://127.0.0.1:11434")
@@ -66,6 +67,13 @@ class TestSettingsUI(unittest.TestCase):
         sf.batch_size_spin.setValue(6)
         sf.confidence_spin.setValue(9)
         sf.bpoint_export_check.setChecked(False)
+        sf.bpoint_format_combo.setCurrentIndex(sf.bpoint_format_combo.findData("both"))
+        sf.bpoint_causale_er_ft_edit.setText("01234")
+        sf.bpoint_sezionale_edit.setText("02")
+        sf.bpoint_4liv_edit.setText("0001")
+        sf.bpoint_cdc_edit.setText("100")
+        sf.bpoint_esig_combo.setCurrentIndex(sf.bpoint_esig_combo.findData("D"))
+        sf.bpoint_only_confirmed_check.setChecked(True)
         with patch("src.ui.settings.QMessageBox.information"):
             sf.save_settings()
 
@@ -74,6 +82,13 @@ class TestSettingsUI(unittest.TestCase):
         self.assertEqual(self.config_manager.get("ollama_batch_size"), 6)
         self.assertEqual(self.config_manager.get("confidence_threshold"), 9)
         self.assertFalse(self.config_manager.get("bpoint_export_enabled"))
+        self.assertEqual(self.config_manager.get("bpoint_export_format"), "both")
+        self.assertEqual(self.config_manager.get("bpoint_causale_er_ft"), "01234")
+        self.assertEqual(self.config_manager.get("bpoint_sezionale"), "02")
+        self.assertEqual(self.config_manager.get("bpoint_default_4liv"), "0001")
+        self.assertEqual(self.config_manager.get("bpoint_default_cdc"), "100")
+        self.assertEqual(self.config_manager.get("bpoint_default_esigibilita"), "D")
+        self.assertTrue(self.config_manager.get("bpoint_only_confirmed"))
         self.assertGreaterEqual(self.dummy_app.title_updated, 1)
         self.assertGreaterEqual(self.dummy_app.rules_vehicles_frame.refresh_bpoint_called, 1)
 

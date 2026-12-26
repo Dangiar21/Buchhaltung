@@ -139,6 +139,10 @@ class SettingsFrame(QWidget):
         self._build_ai_tab()
         self.tab_widget.addTab(self.tab_ai, "KI & Datenschutz")
 
+        self.tab_bpoint = QWidget()
+        self._build_bpoint_tab()
+        self.tab_widget.addTab(self.tab_bpoint, "B.Point")
+
         self.tab_templates = QWidget()
         self._build_templates_tab()
         self.tab_widget.addTab(self.tab_templates, "Globale Kontenpläne")
@@ -179,10 +183,6 @@ class SettingsFrame(QWidget):
         self.skip_duplicates_check = QCheckBox("Bereits verarbeitete Rechnungen automatisch überspringen")
         self.skip_duplicates_check.setChecked(bool(self.config_manager.get("skip_duplicate_invoices", False)))
         form_gen.addRow(QLabel("<b>Dublettenschutz:</b>"), self.skip_duplicates_check)
-
-        self.bpoint_export_check = QCheckBox("Automatischen B.Point-CSV-Export bei 'Buchung erstellen' aktivieren")
-        self.bpoint_export_check.setChecked(bool(self.config_manager.get("bpoint_export_enabled", True)))
-        form_gen.addRow(QLabel("<b>B.Point-Export:</b>"), self.bpoint_export_check)
 
         sys_outer.addLayout(form_gen)
         layout.addWidget(system_card)
@@ -792,7 +792,219 @@ class SettingsFrame(QWidget):
             self.lbl_ollama_status.setStyleSheet("color: #d97706; font-weight: bold;")
 
     # -------------------------------------------------------------
-    # TAB 3: GLOBALE KONTENPLAN-VORLAGEN
+    # TAB 3: B.POINT (86-SPALTEN-TRACCIATO)
+    # -------------------------------------------------------------
+    def _build_bpoint_tab(self):
+        outer_layout = QVBoxLayout(self.tab_bpoint)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_content = QWidget()
+        layout = QVBoxLayout(scroll_content)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(14)
+
+        # Hinweis-Banner
+        info_banner = QFrame()
+        info_banner.setObjectName("WarningBanner")
+        ib_layout = QVBoxLayout(info_banner)
+        ib_layout.setContentsMargins(14, 10, 14, 10)
+        lbl_ib = QLabel(
+            "Diese Werte sind Vorbelegungen für das 86-Spalten-Tracciato ('Consegna Fatture', max. 7 Artikel-Blöcke pro Zeile). "
+            "Bitte Causale, Sezionale, 4. Ebene (4 Liv) und MwSt-Codes einmalig mit eurem B.Point-Mandanten abgleichen."
+        )
+        lbl_ib.setWordWrap(True)
+        lbl_ib.setStyleSheet("color: #92400e; background: transparent; border: none; font-size: 9.5pt;")
+        ib_layout.addWidget(lbl_ib)
+        layout.addWidget(info_banner)
+
+        # Gruppe 1: Export-Einstellungen
+        exp_card = QFrame()
+        exp_card.setObjectName("SectionCard")
+        exp_outer = QVBoxLayout(exp_card)
+        exp_outer.setContentsMargins(20, 16, 20, 16)
+        exp_outer.setSpacing(10)
+
+        lbl_exp = QLabel("Export-Einstellungen")
+        lbl_exp.setFont(ui_font(12, bold=True))
+        exp_outer.addWidget(lbl_exp)
+
+        form_exp = QFormLayout()
+        form_exp.setSpacing(12)
+
+        self.bpoint_export_check = QCheckBox(
+            "Automatischen B.Point-Export bei 'Buchung erstellen' aktivieren"
+        )
+        self.bpoint_export_check.setChecked(bool(self.config_manager.get("bpoint_export_enabled", True)))
+        form_exp.addRow(QLabel("<b>Aktiv:</b>"), self.bpoint_export_check)
+
+        self.bpoint_format_combo = QComboBox()
+        self.bpoint_format_combo.addItem("CSV (Semikolon ';', cp1252) – empfohlen", "csv")
+        self.bpoint_format_combo.addItem("Excel (.xlsx, Textformat für führende Nullen)", "xlsx")
+        self.bpoint_format_combo.addItem("Beide (CSV + Excel)", "both")
+        cur_fmt = str(self.config_manager.get("bpoint_export_format", "csv") or "csv").strip().lower()
+        fmt_idx = self.bpoint_format_combo.findData(cur_fmt)
+        if fmt_idx >= 0:
+            self.bpoint_format_combo.setCurrentIndex(fmt_idx)
+        form_exp.addRow(QLabel("<b>Dateiformat:</b>"), self.bpoint_format_combo)
+
+        self.bpoint_aggregate_check = QCheckBox(
+            "Positionen mit gleichem Konto, MwSt, Natura & Cod. IVA zusammenfassen (empfohlen für max. 7 Blöcke)"
+        )
+        self.bpoint_aggregate_check.setChecked(bool(self.config_manager.get("bpoint_aggregate_lines", True)))
+        form_exp.addRow(QLabel("<b>Gruppierung:</b>"), self.bpoint_aggregate_check)
+
+        self.bpoint_only_confirmed_check = QCheckBox(
+            "Unbestätigte KI-Vorschläge im B.Point-Export überspringen"
+        )
+        self.bpoint_only_confirmed_check.setChecked(bool(self.config_manager.get("bpoint_only_confirmed", False)))
+        form_exp.addRow(QLabel("<b>Sicherheitsfilter:</b>"), self.bpoint_only_confirmed_check)
+
+        exp_outer.addLayout(form_exp)
+        layout.addWidget(exp_card)
+
+        # Gruppe 2: Belegkopf & Standardwerte
+        head_card = QFrame()
+        head_card.setObjectName("SectionCard")
+        head_outer = QVBoxLayout(head_card)
+        head_outer.setContentsMargins(20, 16, 20, 16)
+        head_outer.setSpacing(10)
+
+        lbl_head = QLabel("Buchungs- & Konten-Standardwerte")
+        lbl_head.setFont(ui_font(12, bold=True))
+        head_outer.addWidget(lbl_head)
+
+        form_head = QFormLayout()
+        form_head.setSpacing(12)
+
+        caus_er_row = QHBoxLayout()
+        caus_er_row.setSpacing(10)
+        caus_er_row.addWidget(QLabel("Rechnung (FT):"))
+        self.bpoint_causale_er_ft_edit = QLineEdit(str(self.config_manager.get("bpoint_causale_er_ft", "01200") or ""))
+        self.bpoint_causale_er_ft_edit.setMaxLength(5)
+        self.bpoint_causale_er_ft_edit.setFixedWidth(90)
+        self.bpoint_causale_er_ft_edit.setPlaceholderText("01200")
+        caus_er_row.addWidget(self.bpoint_causale_er_ft_edit)
+        caus_er_row.addSpacing(16)
+        caus_er_row.addWidget(QLabel("Gutschrift (NC):"))
+        self.bpoint_causale_er_nc_edit = QLineEdit(str(self.config_manager.get("bpoint_causale_er_nc", "01201") or ""))
+        self.bpoint_causale_er_nc_edit.setMaxLength(5)
+        self.bpoint_causale_er_nc_edit.setFixedWidth(90)
+        self.bpoint_causale_er_nc_edit.setPlaceholderText("01201")
+        caus_er_row.addWidget(self.bpoint_causale_er_nc_edit)
+        caus_er_row.addStretch()
+        form_head.addRow(QLabel("<b>Causale ER (5-stellig):</b>"), caus_er_row)
+
+        caus_ar_row = QHBoxLayout()
+        caus_ar_row.setSpacing(10)
+        caus_ar_row.addWidget(QLabel("Rechnung (FT):"))
+        self.bpoint_causale_ar_ft_edit = QLineEdit(str(self.config_manager.get("bpoint_causale_ar_ft", "01100") or ""))
+        self.bpoint_causale_ar_ft_edit.setMaxLength(5)
+        self.bpoint_causale_ar_ft_edit.setFixedWidth(90)
+        self.bpoint_causale_ar_ft_edit.setPlaceholderText("01100")
+        caus_ar_row.addWidget(self.bpoint_causale_ar_ft_edit)
+        caus_ar_row.addSpacing(16)
+        caus_ar_row.addWidget(QLabel("Gutschrift (NC):"))
+        self.bpoint_causale_ar_nc_edit = QLineEdit(str(self.config_manager.get("bpoint_causale_ar_nc", "01101") or ""))
+        self.bpoint_causale_ar_nc_edit.setMaxLength(5)
+        self.bpoint_causale_ar_nc_edit.setFixedWidth(90)
+        self.bpoint_causale_ar_nc_edit.setPlaceholderText("01101")
+        caus_ar_row.addWidget(self.bpoint_causale_ar_nc_edit)
+        caus_ar_row.addStretch()
+        form_head.addRow(QLabel("<b>Causale AR (5-stellig):</b>"), caus_ar_row)
+
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(10)
+        meta_row.addWidget(QLabel("Sezionale:"))
+        self.bpoint_sezionale_edit = QLineEdit(str(self.config_manager.get("bpoint_sezionale", "") or ""))
+        self.bpoint_sezionale_edit.setMaxLength(2)
+        self.bpoint_sezionale_edit.setFixedWidth(70)
+        self.bpoint_sezionale_edit.setPlaceholderText("z. B. 01")
+        meta_row.addWidget(self.bpoint_sezionale_edit)
+        meta_row.addSpacing(16)
+        meta_row.addWidget(QLabel("4 Liv:"))
+        self.bpoint_4liv_edit = QLineEdit(str(self.config_manager.get("bpoint_default_4liv", "") or ""))
+        self.bpoint_4liv_edit.setMaxLength(4)
+        self.bpoint_4liv_edit.setFixedWidth(85)
+        self.bpoint_4liv_edit.setPlaceholderText("z. B. 0001")
+        meta_row.addWidget(self.bpoint_4liv_edit)
+        meta_row.addSpacing(16)
+        meta_row.addWidget(QLabel("CdC:"))
+        self.bpoint_cdc_edit = QLineEdit(str(self.config_manager.get("bpoint_default_cdc", "") or ""))
+        self.bpoint_cdc_edit.setMaxLength(3)
+        self.bpoint_cdc_edit.setFixedWidth(75)
+        self.bpoint_cdc_edit.setPlaceholderText("3-st.")
+        meta_row.addWidget(self.bpoint_cdc_edit)
+        meta_row.addStretch()
+        form_head.addRow(QLabel("<b>Optionale Felder:</b>"), meta_row)
+
+        self.bpoint_esig_combo = QComboBox()
+        self.bpoint_esig_combo.addItem("I – Sofort (Immediata)", "I")
+        self.bpoint_esig_combo.addItem("D – Aufgeschoben (Differita)", "D")
+        self.bpoint_esig_combo.addItem("S – Split Payment (Scissione pagamenti)", "S")
+        cur_esig = str(self.config_manager.get("bpoint_default_esigibilita", "I") or "I").strip().upper()
+        esig_idx = self.bpoint_esig_combo.findData(cur_esig)
+        if esig_idx >= 0:
+            self.bpoint_esig_combo.setCurrentIndex(esig_idx)
+        self.bpoint_esig_combo.setMaximumWidth(320)
+        form_head.addRow(QLabel("<b>Standard Esigibilità IVA:</b>"), self.bpoint_esig_combo)
+
+        head_outer.addLayout(form_head)
+        layout.addWidget(head_card)
+
+        # Gruppe 3: Kontierung & MwSt-Codes
+        map_card = QFrame()
+        map_card.setObjectName("SectionCard")
+        map_layout = QVBoxLayout(map_card)
+        map_layout.setContentsMargins(20, 16, 20, 16)
+        map_layout.setSpacing(10)
+
+        lbl_map = QLabel("Kontierung & MwSt-Codes (Cod. IVA)")
+        lbl_map.setFont(ui_font(12, bold=True))
+        map_layout.addWidget(lbl_map)
+
+        lbl_map_desc = QLabel(
+            "Die Kontonummern in 'Codice conto1..7' stammen automatisch aus deinen Regeln, dem Cache und der KI. "
+            "Die Zuordnung von MwSt-% und Natura-Code zu 'Codice IVA1..7' pflegst du in der Ansicht 'Regeln'."
+        )
+        lbl_map_desc.setWordWrap(True)
+        lbl_map_desc.setStyleSheet("color: #64748b;")
+        map_layout.addWidget(lbl_map_desc)
+
+        map_btn_row = QHBoxLayout()
+        btn_open_iva = QPushButton(" MwSt-Codes (Cod. IVA) öffnen")
+        btn_open_iva.setIcon(qta.icon("fa5s.sliders-h", color="#475569"))
+        btn_open_iva.clicked.connect(self._open_bpoint_iva_tab)
+        map_btn_row.addWidget(btn_open_iva)
+        map_btn_row.addStretch()
+        map_layout.addLayout(map_btn_row)
+        layout.addWidget(map_card)
+
+        btn_save_row = QHBoxLayout()
+        btn_save_row.addStretch()
+        btn_save_bp = QPushButton(" Speichern")
+        btn_save_bp.setIcon(qta.icon("fa5s.save", color="#ffffff"))
+        btn_save_bp.setFixedWidth(160)
+        btn_save_bp.setObjectName("PrimaryBtn")
+        btn_save_bp.clicked.connect(self.save_settings)
+        btn_save_row.addWidget(btn_save_bp)
+        layout.addLayout(btn_save_row)
+        layout.addStretch()
+
+        scroll.setWidget(scroll_content)
+        outer_layout.addWidget(scroll)
+
+    def _open_bpoint_iva_tab(self):
+        if hasattr(self.app, "show_rules_vehicles"):
+            self.app.show_rules_vehicles()
+        rf = getattr(self.app, "rules_vehicles_frame", None)
+        if rf is not None and hasattr(rf, "tab_widget"):
+            rf.tab_widget.setCurrentIndex(2)
+
+    # -------------------------------------------------------------
+    # TAB 4: GLOBALE KONTENPLAN-VORLAGEN
     # -------------------------------------------------------------
     def _build_templates_tab(self):
         layout = QVBoxLayout(self.tab_templates)
@@ -1061,6 +1273,17 @@ class SettingsFrame(QWidget):
         cfg["data_dir"] = new_data_dir
         cfg["skip_duplicate_invoices"] = bool(self.skip_duplicates_check.isChecked())
         cfg["bpoint_export_enabled"] = bool(self.bpoint_export_check.isChecked())
+        cfg["bpoint_export_format"] = str(self.bpoint_format_combo.currentData() or "csv")
+        cfg["bpoint_aggregate_lines"] = bool(self.bpoint_aggregate_check.isChecked())
+        cfg["bpoint_only_confirmed"] = bool(self.bpoint_only_confirmed_check.isChecked())
+        cfg["bpoint_causale_er_ft"] = self.bpoint_causale_er_ft_edit.text().strip()
+        cfg["bpoint_causale_er_nc"] = self.bpoint_causale_er_nc_edit.text().strip()
+        cfg["bpoint_causale_ar_ft"] = self.bpoint_causale_ar_ft_edit.text().strip()
+        cfg["bpoint_causale_ar_nc"] = self.bpoint_causale_ar_nc_edit.text().strip()
+        cfg["bpoint_sezionale"] = self.bpoint_sezionale_edit.text().strip()
+        cfg["bpoint_default_4liv"] = self.bpoint_4liv_edit.text().strip()
+        cfg["bpoint_default_cdc"] = self.bpoint_cdc_edit.text().strip()
+        cfg["bpoint_default_esigibilita"] = str(self.bpoint_esig_combo.currentData() or "I")
         self.config_manager.save(cfg)
 
         key_warning = ""

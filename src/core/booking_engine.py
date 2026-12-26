@@ -8,7 +8,7 @@ import traceback
 from typing import Callable, List, Optional
 
 from src.core import booking_ai, rules_engine
-from src.core.bpoint_exporter import export_bpoint_csv
+from src.core.bpoint_exporter import export_bpoint_files
 from src.core.cache_matcher import SupplierCacheIndex, normalize_cache_lookup
 from src.core.excel_writer import write_invoices_excel
 from src.core.sdi_parser import collect_invoice_files, parse_sdi_xml
@@ -319,6 +319,10 @@ def parse_xml_to_list(
                 "Summendifferenz_EUR": item.get("Summendifferenz_EUR", 0.0),
                 "Dublette": "",
                 "Dateiname": item.get("Dateiname", os.path.basename(xml_path)),
+                "_bpoint_cedente": item.get("_bpoint_cedente"),
+                "_bpoint_cessionario": item.get("_bpoint_cessionario"),
+                "Ref_Doc_Data": item.get("Ref_Doc_Data", ""),
+                "Ref_Doc_Numero": item.get("Ref_Doc_Numero", ""),
             }
         )
 
@@ -643,13 +647,13 @@ def run_conversion(
         generated_files.append(excel_path)
         logger.info("[OK] Excel erfolgreich generiert: %s", excel_path)
 
-        # B.Point-CSV-Export (neben der Excel-Datei)
+        # B.Point-Export (86-Spalten-Tracciato neben der Excel-Datei)
         if bpoint_enabled:
-            bp_path = os.path.splitext(excel_path)[0] + "_BPoint.csv"
-            created_bp = export_bpoint_csv(alle_positionen, bp_path, db=db)
-            if created_bp:
-                generated_files.append(created_bp)
-                logger.info("[OK] B.Point-CSV erstellt: %s", created_bp)
+            base_bp = os.path.splitext(excel_path)[0] + "_BPoint"
+            created_bps = export_bpoint_files(alle_positionen, base_bp, db=db, config=cfg)
+            for bp_file in created_bps:
+                generated_files.append(bp_file)
+                logger.info("[OK] B.Point-Export erstellt: %s", bp_file)
 
         if db is not None and neue_targas_set:
             db.upsert_vehicles({kz: "UNBEKANNT" for kz in neue_targas_set})

@@ -59,6 +59,17 @@ class ConfigManager:
             "api_privacy_confirmed": False,
             "skip_duplicate_invoices": False,
             "bpoint_export_enabled": True,
+            "bpoint_export_format": "csv",
+            "bpoint_causale_er_ft": "01200",
+            "bpoint_causale_er_nc": "01201",
+            "bpoint_causale_ar_ft": "01100",
+            "bpoint_causale_ar_nc": "01101",
+            "bpoint_sezionale": "",
+            "bpoint_default_4liv": "",
+            "bpoint_default_cdc": "",
+            "bpoint_default_esigibilita": "I",
+            "bpoint_aggregate_lines": True,
+            "bpoint_only_confirmed": False,
         }
         self._secret_keys = SECRET_CONFIG_KEYS
         self.config = self.load()
